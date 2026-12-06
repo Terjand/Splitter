@@ -17,6 +17,7 @@ local open, closedAt = {}, {}
 local snap, ready, lastMoney
 local trade, outgoingMail
 local inbox, processed = {}, {}
+local OnMailItemArrived -- defined in the mail section
 
 ---------------------------------------------------------------------------
 -- Which window is open
@@ -173,17 +174,36 @@ T.ItemText = ItemText
 -- Bag changes
 ---------------------------------------------------------------------------
 
+-- When loot is disenchanted, milled, prospected or opened, what comes out of it
+-- belongs to the same session, even after looting has ended.
+local CONVERT_WINDOW = 4
+local conversion -- { s = session, from = record, member = name, label = text, at = time }
+local lastSpell  -- { name = spell name, at = time }
+
+local function ActiveConversion()
+    if conversion and GetTime() - conversion.at <= CONVERT_WINDOW and S:IsOpen(conversion.s) then
+        return conversion
+    end
+end
+
 local function OnIncrease(itemID, n, ctx, new)
-    if ctx == nil then
-        local s = S:Collecting()
+    if ctx == nil or ctx == "craft" then
+        local conv = ActiveConversion()
+        local s = conv and conv.s or (ctx == nil and S:Collecting())
         if s and Trackable(new.info[itemID]) then
             local link = new.links[itemID]
-            local rec = T:Record(s, itemID, link, S:Me(), s.mine)
-            rec.looted = rec.looted + n
-            rec.held = rec.held + n
+            local rec = T:Record(s, itemID, link, S:Me(), conv and conv.member or s.mine)
             local price = new.info[itemID].price
             if price and price > 0 then rec.unitValue = price end
-            Log(rec, "Looted x" .. n)
+            if conv then
+                Add(rec, "received", n)
+                rec.held = rec.held + n
+                Log(rec, string.format("From %s (%s) x%d", ItemText(conv.from), conv.label, n))
+            else
+                rec.looted = rec.looted + n
+                rec.held = rec.held + n
+                Log(rec, "Looted x" .. n)
+            end
             S:Changed(s)
         end
     elseif ctx == "merchant" then
@@ -230,9 +250,11 @@ local function OnDecrease(itemID, n, after, ctx, old, new)
         -- session are assumed to go first, so only count what goes below the loot amount.
         local excess = HeldTotal(itemID) - after
         if excess > 0 then
+            local label = (lastSpell and GetTime() - lastSpell.at <= CONVERT_WINDOW and lastSpell.name) or "used up"
             Take(itemID, "held", math.min(excess, n), function(s, rec, k)
                 Add(rec, "usedQty", k)
-                Log(rec, "Used up, destroyed or disenchanted x" .. k)
+                Log(rec, (label == "used up" and "Used up or destroyed" or label) .. " x" .. k)
+                conversion = { s = s, from = rec, member = rec.member, label = label:lower(), at = GetTime() }
             end)
         end
     end
@@ -245,18 +267,26 @@ function T:OnBags()
     snap = new
     if not old then return end
     local ctx = CurrentContext()
-    if ctx == "trade" or ctx == "mail" then return end
+    if ctx == "trade" then return end
 
     local ids = {}
     for id in pairs(new.counts) do ids[id] = true end
     for id in pairs(old.counts) do ids[id] = true end
+    if ctx == "mail" then
+        for id in pairs(ids) do
+            local d = (new.counts[id] or 0) - (old.counts[id] or 0)
+            if d > 0 then OnMailItemArrived(id, d) end
+        end
+        return
+    end
+    -- Things that went away first, so disenchanting can pass its loot on.
     for id in pairs(ids) do
         local before, after = old.counts[id] or 0, new.counts[id] or 0
-        if after > before then
-            OnIncrease(id, after - before, ctx, new)
-        elseif after < before then
-            OnDecrease(id, before - after, after, ctx, old, new)
-        end
+        if after < before then OnDecrease(id, before - after, after, ctx, old, new) end
+    end
+    for id in pairs(ids) do
+        local before, after = old.counts[id] or 0, new.counts[id] or 0
+        if after > before then OnIncrease(id, after - before, ctx, new) end
     end
 end
 
@@ -278,7 +308,10 @@ function T:OnMoney()
     local now = GetMoney()
     local delta = now - (lastMoney or now)
     lastMoney = now
-    if delta <= 0 or CurrentContext() then return end
+    if delta <= 0 then return end
+    local ctx = CurrentContext()
+    if ctx == "mail" then T:OnMailGold(delta) return end
+    if ctx then return end
     local s = S:Collecting()
     if not s then return end
     s.lootGold = (s.lootGold or 0) + delta
@@ -356,10 +389,38 @@ end
 -- Mail
 ---------------------------------------------------------------------------
 
+-- Auction mail is recognised by its invoice, or by its subject when the game has
+-- not loaded the invoice yet. Each sale is counted once, however it is opened:
+-- through TakeInboxMoney/AutoLootMailItem, or simply by the gold arriving.
+local seenSales, usedSales, saleInfo = {}, {}, {}   -- sale id -> count / count / details
+local returnable, returned = {}, {}                -- itemID -> units seen in AH return mail / taken
+local hookedMoney = {}                              -- amount -> sales already credited by a hook
+
+local function SubjectPattern(fmt)
+    if type(fmt) ~= "string" then return nil end
+    local p = fmt:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"):gsub("%%%%s", "(.+)")
+    return "^" .. p .. "$"
+end
+
+local function SoldItemFromSubject(subject)
+    local pattern = SubjectPattern(AUCTION_SOLD_MAIL_SUBJECT or "Auction successful: %s")
+    local item = subject and pattern and subject:match(pattern)
+    if not item then return nil end
+    local name, n = item:match("^(.-) %((%d+)%)$")
+    if name then return name, tonumber(n) end
+    return item, 1
+end
+
+function T:ResetMail()
+    wipe(seenSales); wipe(usedSales); wipe(saleInfo)
+    wipe(returnable); wipe(returned); wipe(hookedMoney)
+end
+
 function T:CacheInbox()
     wipe(inbox)
+    local snapshotSales, snapshotReturns = {}, {}
     for i = 1, (GetInboxNumItems() or 0) do
-        local _, _, sender, subject, money, _, daysLeft, hasItem, _, _, _, canReply = GetInboxHeader(i)
+        local _, _, sender, subject, money, _, _, hasItem, _, _, _, canReply = GetInboxHeader(i)
         local e = { sender = sender, money = money or 0, canReply = canReply, items = {} }
         local invoiceType, itemName, _, bid, _, _, consignment, _, _, _, count = GetInboxInvoiceInfo(i)
         if invoiceType then
@@ -371,22 +432,47 @@ function T:CacheInbox()
                 if itemID then e.items[a] = { id = itemID, count = n or 1 } end
             end
         end
-        e.key = table.concat({ tostring(sender), tostring(subject), tostring(money), tostring(daysLeft) }, "\31")
+
+        -- A sale: an invoice from the seller side, or an "Auction successful" subject.
+        if e.money > 0 then
+            local item, n, gold
+            if e.invoice and e.invoice.type == "seller" and e.invoice.item then
+                item = e.invoice.item
+                n = (e.invoice.count and e.invoice.count > 0) and e.invoice.count or nil
+                gold = e.invoice.bid - e.invoice.consignment -- the deposit is refunded, so it is not profit
+            end
+            local subjItem, subjCount = SoldItemFromSubject(subject)
+            if subjItem then
+                item = item or subjItem
+                n = n or subjCount
+                gold = gold or e.money
+            end
+            if item then
+                local id = table.concat({ tostring(sender), tostring(subject), tostring(e.money) }, "\31")
+                e.saleId = id
+                snapshotSales[id] = (snapshotSales[id] or 0) + 1
+                saleInfo[id] = { item = item, count = n or 1, gold = gold, money = e.money }
+            end
+        end
+        -- Expired or cancelled auctions come back with no reply button and no invoice.
+        if not canReply and not e.invoice and not e.saleId then
+            for _, it in pairs(e.items) do
+                snapshotReturns[it.id] = (snapshotReturns[it.id] or 0) + it.count
+            end
+        end
         inbox[i] = e
     end
+    for id, n in pairs(snapshotSales) do seenSales[id] = math.max(seenSales[id] or 0, n) end
+    for id, n in pairs(snapshotReturns) do returnable[id] = math.max(returnable[id] or 0, n + (returned[id] or 0)) end
 end
 
-local function OnMailMoney(i)
-    local e = inbox[i]
-    if not e or e.money <= 0 or processed[e.key .. ":money"] then return end
-    processed[e.key .. ":money"] = true
-    local inv = e.invoice
-    if not inv or inv.type ~= "seller" or not inv.item then return end
-
-    local count = (inv.count and inv.count > 0) and inv.count or 1
-    local unit = (inv.bid - inv.consignment) / count -- the deposit is refunded, so it is not profit
+local function CreditSale(id)
+    local info = saleInfo[id]
+    if not info or (usedSales[id] or 0) >= (seenSales[id] or 0) then return false end
+    usedSales[id] = (usedSales[id] or 0) + 1
+    local unit = info.gold / info.count
     local gold, sold, item = 0, 0, nil
-    TakeWhere(function(rec) return (rec.name or S.ItemName(rec.itemID, rec.link)) == inv.item end, "onAH", count,
+    TakeWhere(function(rec) return (rec.name or S.ItemName(rec.itemID, rec.link)) == info.item end, "onAH", info.count,
         function(s, rec, n)
             Add(rec, "ahQty", n)
             Add(rec, "ahGold", unit * n)
@@ -394,28 +480,45 @@ local function OnMailMoney(i)
             gold, sold, item = gold + unit * n, sold + n, rec
         end)
     if item then S.Notify("sold " .. ItemText(item, sold) .. " on the auction house for " .. S.Money(gold) .. ".") end
+    return true
 end
 
-local function OnMailItem(i, a)
+local function OnMailMoney(i)
     local e = inbox[i]
-    local it = e and e.items[a]
-    if not it or processed[e.key .. ":" .. a] then return end
-    processed[e.key .. ":" .. a] = true
-    -- Expired or cancelled auctions come back from the auction house (no reply, no invoice).
-    if not e.canReply and not e.invoice then
-        Take(it.id, "onAH", it.count, function(s, rec, n)
-            Add(rec, "held", n)
-            Log(rec, "Came back from the auction house x" .. n)
-        end)
+    if not e or not e.saleId or processed[i .. e.saleId] then return end
+    processed[i .. e.saleId] = true
+    if CreditSale(e.saleId) then
+        hookedMoney[e.money] = (hookedMoney[e.money] or 0) + 1
     end
+end
+
+-- Gold arrived while the mailbox is open: match it to a sale mail by amount.
+function T:OnMailGold(amount)
+    if (hookedMoney[amount] or 0) > 0 then
+        hookedMoney[amount] = hookedMoney[amount] - 1 -- already counted by a hook
+        return
+    end
+    for id, info in pairs(saleInfo) do
+        if info.money == amount and (usedSales[id] or 0) < (seenSales[id] or 0) then
+            CreditSale(id)
+            return
+        end
+    end
+end
+
+-- Items appeared in the bags while the mailbox is open.
+function OnMailItemArrived(itemID, n)
+    local k = math.min(n, (returnable[itemID] or 0) - (returned[itemID] or 0))
+    if k <= 0 then return end
+    returned[itemID] = (returned[itemID] or 0) + k
+    Take(itemID, "onAH", k, function(s, rec, m)
+        Add(rec, "held", m)
+        Log(rec, "Came back from the auction house x" .. m)
+    end)
 end
 
 local function OnAutoLoot(i)
     OnMailMoney(i)
-    local e = inbox[i]
-    if e then
-        for a in pairs(e.items) do OnMailItem(i, a) end
-    end
 end
 
 local function OnSendMail(recipient)
@@ -484,6 +587,17 @@ function T:Keep(s, rec, value)
     S:Changed(s)
 end
 
+-- For auction sales Splitter missed: count everything on the AH as sold for this much.
+function T:MarkAHSold(s, rec, value)
+    local n = rec.onAH or 0
+    if n <= 0 then return end
+    rec.onAH = 0
+    Add(rec, "ahQty", n)
+    Add(rec, "ahGold", value)
+    Log(rec, "Marked as sold on the auction house x" .. n .. " for " .. S.Money(value, true))
+    S:Changed(s)
+end
+
 function T:SetExcluded(s, rec, excluded)
     rec.excluded = excluded and true or nil
     Log(rec, excluded and "Marked as not session loot" or "Counted as session loot again")
@@ -532,8 +646,9 @@ function T:Init()
         "MAIL_INBOX_UPDATE", "MAIL_SEND_SUCCESS", "MAIL_FAILED",
     }) do Register(event) end
 
+    pcall(frame.RegisterUnitEvent, frame, "UNIT_SPELLCAST_SUCCEEDED", "player")
+
     if TakeInboxMoney then hooksecurefunc("TakeInboxMoney", OnMailMoney) end
-    if TakeInboxItem then hooksecurefunc("TakeInboxItem", OnMailItem) end
     if AutoLootMailItem then hooksecurefunc("AutoLootMailItem", OnAutoLoot) end
     if SendMail then hooksecurefunc("SendMail", OnSendMail) end
 
@@ -547,6 +662,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
         if event == "TRADE_SHOW" then
             trade = { partner = TradePartner(), give = {}, getMoney = 0 }
         elseif event == "MAIL_SHOW" then
+            T:ResetMail()
             T:CacheInbox()
         end
         return
@@ -561,12 +677,24 @@ frame:SetScript("OnEvent", function(self, event, ...)
         lastMoney = GetMoney()
     elseif event == "PLAYER_MONEY" then
         T:OnMoney()
+    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+        local unit, _, spellID = ...
+        if unit == "player" and spellID and not (issecretvalue and issecretvalue(spellID)) then
+            local name = C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(spellID)
+            if not name and GetSpellInfo then name = GetSpellInfo(spellID) end
+            if name and not (issecretvalue and issecretvalue(name)) then
+                lastSpell = { name = name, at = GetTime() }
+            end
+        end
     elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" or event == "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" then
         local key = interactionContext[...]
         if key then
             local isOpen = event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW"
             SetOpen(key, isOpen)
-            if key == "mail" and isOpen then T:CacheInbox() end
+            if key == "mail" and isOpen then
+                T:ResetMail()
+                T:CacheInbox()
+            end
             if key == "trade" and isOpen and not trade then
                 trade = { partner = TradePartner(), give = {}, getMoney = 0 }
             end

@@ -835,11 +835,16 @@ end
 
 local ITEM_ROW = 30
 
-local function MyItems(s)
+local function MyItems(s, filter)
     local list = {}
     if not s then return list end
     for _, rec in ipairs(s.items) do
-        if rec.member == s.mine or rec.holder == S:Me() then list[#list + 1] = rec end
+        if rec.member == s.mine or rec.holder == S:Me() then
+            local pending = S.ItemPending(rec) > 0 and not rec.excluded
+            if filter == "all" or (filter == "pending" and pending) or (filter == "done" and not pending) then
+                list[#list + 1] = rec
+            end
+        end
     end
     table.sort(list, function(a, b)
         local pa, pb = S.ItemPending(a) > 0, S.ItemPending(b) > 0
@@ -852,22 +857,33 @@ end
 local function ItemStatus(rec)
     if rec.excluded then return Colorize("not counted", C.faint) end
     local parts = {}
+    local pending = S.ItemPending(rec)
     if rec.held > 0 then parts[#parts + 1] = rec.held .. " to sell" end
     if (rec.onAH or 0) > 0 then parts[#parts + 1] = rec.onAH .. " on AH" end
     if (rec.stored or 0) > 0 then parts[#parts + 1] = rec.stored .. " in bank" end
     local sold = (rec.vendorQty or 0) + (rec.ahQty or 0) + (rec.tradeQty or 0)
     if sold > 0 then parts[#parts + 1] = sold .. " sold" end
     if (rec.keptQty or 0) > 0 then parts[#parts + 1] = rec.keptQty .. " kept" end
-    local gone = (rec.gaveQty or 0) + (rec.usedQty or 0) + (rec.transferQty or 0)
-    if gone > 0 then parts[#parts + 1] = gone .. " gone" end
+    if (rec.usedQty or 0) > 0 then parts[#parts + 1] = rec.usedQty .. " used up" end
+    if (rec.gaveQty or 0) > 0 then parts[#parts + 1] = rec.gaveQty .. " given away" end
+    if (rec.transferQty or 0) > 0 then parts[#parts + 1] = rec.transferQty .. " passed on" end
     if rec.holder ~= S:Me() then parts[#parts + 1] = "on " .. S.ShortName(rec.holder) end
-    return table.concat(parts, "  ·  ")
+    local text = table.concat(parts, "  ·  ")
+    if pending == 0 then text = Colorize(text ~= "" and text or "done", C.faint) end
+    return text
 end
 
 local function BuildItemsPage()
     local body, page = NewPage("items", "My loot")
 
-    local items = List(body, 0, ITEM_ROW * 7 + 2, ITEM_ROW, function(parent, i)
+    local filterLbl = Text(body, 12, C.faint)
+    filterLbl:SetPoint("TOPLEFT", 0, -9)
+    filterLbl:SetText("SHOW")
+    local filter = Segmented(body, 50, 0, 330, {
+        { label = "All", value = "all" }, { label = "Still to sell", value = "pending" }, { label = "Done", value = "done" },
+    }, function(v) S.db.itemFilter = v; S:RefreshUI() end)
+
+    local items = List(body, -40, ITEM_ROW * 6 + 2, ITEM_ROW, function(parent, i)
         local r = BaseRow(parent, i, true)
         r.icon = r:CreateTexture(nil, "ARTWORK")
         r.icon:SetSize(20, 20)
@@ -896,7 +912,7 @@ local function BuildItemsPage()
         end)
         r:SetScript("OnLeave", function(self) self.hover:Hide(); GameTooltip:Hide() end)
         return r
-    end, "No loot recorded in this session yet.")
+    end, "No items here.")
 
     -- Details of the selected item
     local detail = CreateFrame("Frame", nil, body)
@@ -942,12 +958,12 @@ local function BuildItemsPage()
     local AW = CONTENT_W - AX
     local actTitle = Text(detail, 11, C.faint)
     actTitle:SetPoint("TOPLEFT", AX, -46)
-    actTitle:SetText("KEEP IT YOURSELF")
+    actTitle:SetText("SET A VALUE")
     local actDesc = Text(detail, 12, C.dim)
     actDesc:SetPoint("TOPLEFT", AX, -64)
     actDesc:SetWidth(AW)
     actDesc:SetWordWrap(true)
-    actDesc:SetText("Keep what is left of this item and add an agreed value to what you made.")
+    actDesc:SetText("Keep what is left at a value the group agrees on, or enter an auction sale Splitter missed.")
     local valueInput = Input(detail, AX, -104, AW, "Value", "e.g. 120g 50s", nil, nil, "0g")
     local keepBtn = Btn(detail, "Keep the rest", 130, function()
         local s, rec = Selected(), selectedItem
@@ -958,6 +974,15 @@ local function BuildItemsPage()
         valueInput:SetText("")
     end, true)
     keepBtn:SetPoint("TOPLEFT", AX, -160)
+    local ahBtn = Btn(detail, "Sold on AH", 110, function()
+        local s, rec = Selected(), selectedItem
+        local value = ParseMoney(valueInput:GetText())
+        if not s or not rec then return end
+        if not value then S.Print("type what it sold for in total, for example 120g 50s.") return end
+        S.Tracker:MarkAHSold(s, rec, value)
+        valueInput:SetText("")
+    end)
+    ahBtn:SetPoint("LEFT", keepBtn, "RIGHT", 8, 0)
 
     local exTitle = Text(detail, 11, C.faint)
     exTitle:SetPoint("TOPLEFT", AX, -204)
@@ -973,12 +998,14 @@ local function BuildItemsPage()
     noSel:SetPoint("TOP", 0, -100)
     noSel:SetText("Select an item to see what happened to it.")
 
-    local detailParts = { dIcon, dName, dSub, logTitle, actTitle, actDesc, valueInput.label, valueInput.box, keepBtn, exTitle, excludeBtn }
+    local detailParts = { dIcon, dName, dSub, logTitle, actTitle, actDesc, valueInput.label, valueInput.box, keepBtn, ahBtn, exTitle, excludeBtn }
 
     AddRefresher(function()
         local s = Selected()
         page.subtitle:SetText(s and (s.name .. "  ·  everything you looted, and what happened to it") or "No session selected.")
-        local list = MyItems(s)
+        S.db.itemFilter = S.db.itemFilter or "all"
+        filter:SetValue(S.db.itemFilter)
+        local list = MyItems(s, S.db.itemFilter)
         local found = false
         for _, rec in ipairs(list) do if rec == selectedItem then found = true end end
         if not found then selectedItem = nil end
@@ -989,7 +1016,7 @@ local function BuildItemsPage()
             r.icon:SetTexture(C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(rec.itemID) or GetItemIcon(rec.itemID))
             local total = (rec.looted or 0) + (rec.received or 0)
             r.name:SetText((rec.link or rec.name or ("item " .. rec.itemID)) .. (total > 1 and Colorize("  x" .. total, C.dim) or ""))
-            r.name:SetAlpha(rec.excluded and 0.45 or 1)
+            r.name:SetAlpha((rec.excluded or S.ItemPending(rec) == 0) and 0.55 or 1)
             r.status:SetText(ItemStatus(rec))
             local gold = S.ItemGold(rec)
             r.gold:SetText(gold > 0 and S.Money(gold) or Colorize("-", C.faint))
@@ -1033,10 +1060,11 @@ local function BuildItemsPage()
 
         local canKeep = s and s.phase ~= "closed" and not rec.excluded and (rec.held + (rec.stored or 0)) > 0 and rec.holder == S:Me()
         keepBtn:SetActive(canKeep or false)
+        ahBtn:SetActive((s and s.phase ~= "closed" and not rec.excluded and (rec.onAH or 0) > 0 and rec.holder == S:Me()) or false)
         excludeBtn:SetActive(s and s.phase ~= "closed" or false)
         excludeBtn.label:SetText(rec.excluded and "Count this item again" or "Don't count this item")
         if not valueInput:HasFocus() and valueInput:GetText() == "" then
-            valueInput.box:SetAlpha(canKeep and 1 or 0.5)
+            valueInput.box:SetAlpha((canKeep or (rec.onAH or 0) > 0) and 1 or 0.5)
         end
     end)
 end
