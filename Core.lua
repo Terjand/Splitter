@@ -373,7 +373,8 @@ function S:Recompute(session)
             t.kept = t.kept + (rec.keptGold or 0)
             local p = S.ItemPending(rec)
             t.pending = t.pending + p
-            t.unsold = t.unsold + p * (rec.unitValue or 0)
+            t.unsold = t.unsold + ((rec.held or 0) + (rec.stored or 0)) * (rec.unitValue or 0)
+                + (S.Tracker.Auctions and S.Tracker.Auctions.ActiveValue(rec) or (rec.onAH or 0) * (rec.unitValue or 0))
         end
     end
     local changed = false

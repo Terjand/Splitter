@@ -238,7 +238,7 @@ local function OnDecrease(itemID, n, after, ctx, old, new)
     elseif ctx == "auction" then
         Take(itemID, "held", n, function(s, rec, k)
             Add(rec, "onAH", k)
-            Log(rec, "Put on the auction house x" .. k)
+            T.Auctions:OnPosted(rec, k)
         end)
     elseif ctx == "bank" then
         Take(itemID, "held", n, function(s, rec, k)
@@ -471,11 +471,14 @@ local function CreditSale(id)
     if not info or (usedSales[id] or 0) >= (seenSales[id] or 0) then return false end
     usedSales[id] = (usedSales[id] or 0) + 1
     local unit = info.gold / info.count
+    -- Sales noticed earlier only need their estimate replaced by the real amount.
+    local remaining = T.Auctions:Settle(info.item, info.count, unit)
     local gold, sold, item = 0, 0, nil
-    TakeWhere(function(rec) return (rec.name or S.ItemName(rec.itemID, rec.link)) == info.item end, "onAH", info.count,
+    TakeWhere(function(rec) return (rec.name or S.ItemName(rec.itemID, rec.link)) == info.item end, "onAH", remaining,
         function(s, rec, n)
             Add(rec, "ahQty", n)
             Add(rec, "ahGold", unit * n)
+            T.Auctions:SoldByMail(rec, n, unit)
             Log(rec, "Sold on the auction house x" .. n .. " for " .. S.Money(unit * n, true))
             gold, sold, item = gold + unit * n, sold + n, rec
         end)
@@ -513,6 +516,7 @@ function OnMailItemArrived(itemID, n)
     returned[itemID] = (returned[itemID] or 0) + k
     Take(itemID, "onAH", k, function(s, rec, m)
         Add(rec, "held", m)
+        T.Auctions:Returned(rec, m)
         Log(rec, "Came back from the auction house x" .. m)
     end)
 end
@@ -591,6 +595,8 @@ end
 function T:MarkAHSold(s, rec, value)
     local n = rec.onAH or 0
     if n <= 0 then return end
+    T.Auctions.Sync(rec)
+    T.Auctions:ManualSold(rec, n, value)
     rec.onAH = 0
     Add(rec, "ahQty", n)
     Add(rec, "ahGold", value)
@@ -652,6 +658,7 @@ function T:Init()
     if AutoLootMailItem then hooksecurefunc("AutoLootMailItem", OnAutoLoot) end
     if SendMail then hooksecurefunc("SendMail", OnSendMail) end
 
+    T.Auctions:Init()
     lastMoney = GetMoney()
 end
 

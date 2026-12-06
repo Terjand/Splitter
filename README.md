@@ -8,7 +8,7 @@ A World of Warcraft: Forever addon that tracks what each group member makes duri
 2. **Loot.** Gold and items you loot while the session collects count toward the split. Anything that shows up in your bags while no vendor, mailbox, bank, auction house, trade or profession window is open counts as loot. This also catches personal loot.
 3. **End looting.** New loot stops counting, but Splitter keeps following every item you got:
    - sold to a vendor (the vendor price, buybacks are undone)
-   - put on the auction house, then sold (the sale mail: price minus the AH cut) or returned
+   - put on the auction house: Splitter records what you listed it for, notices when it sells (the "buyer found" message, or your auction list when the AH is open), counts it at the listed price minus the 5% cut, and swaps in the real amount when the sale mail arrives; expired auctions go back to "still to sell"
    - traded to someone for gold (the gold you got)
    - traded or mailed to another session member (they follow it from then on)
    - mailed to one of your own characters (that character follows it for you)

@@ -10,6 +10,7 @@
 
 Core.lua
 Tracker.lua
+Auctions.lua
 Comm.lua
 UI.lua
 MinimapButton.lua

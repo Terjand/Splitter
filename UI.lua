@@ -859,7 +859,11 @@ local function ItemStatus(rec)
     local parts = {}
     local pending = S.ItemPending(rec)
     if rec.held > 0 then parts[#parts + 1] = rec.held .. " to sell" end
-    if (rec.onAH or 0) > 0 then parts[#parts + 1] = rec.onAH .. " on AH" end
+    if (rec.onAH or 0) > 0 then
+        local price, known = S.Tracker.Auctions.ListedPrice(rec)
+        parts[#parts + 1] = rec.onAH .. " on AH" .. ((known and price > 0) and (" for " .. S.Money(price, true)) or "")
+    end
+    if (rec.ahPending or 0) > 0 then parts[#parts + 1] = rec.ahPending .. " sold, gold in mail" end
     if (rec.stored or 0) > 0 then parts[#parts + 1] = rec.stored .. " in bank" end
     local sold = (rec.vendorQty or 0) + (rec.ahQty or 0) + (rec.tradeQty or 0)
     if sold > 0 then parts[#parts + 1] = sold .. " sold" end
@@ -932,23 +936,23 @@ local function BuildItemsPage()
 
     local LEFT_W = 300
     local lines = {}
-    for i = 1, 7 do
+    for i = 1, 8 do
         local l = Text(detail, 12, C.dim)
-        l:SetPoint("TOPLEFT", 0, -46 - (i - 1) * 18)
+        l:SetPoint("TOPLEFT", 0, -46 - (i - 1) * 17)
         l:SetWidth(LEFT_W)
         local v = Text(detail, 12, C.text)
-        v:SetPoint("TOPRIGHT", detail, "TOPLEFT", LEFT_W, -46 - (i - 1) * 18)
+        v:SetPoint("TOPRIGHT", detail, "TOPLEFT", LEFT_W, -46 - (i - 1) * 17)
         v:SetJustifyH("RIGHT")
         lines[i] = { l, v }
     end
 
     local logTitle = Text(detail, 11, C.faint)
-    logTitle:SetPoint("TOPLEFT", 0, -180)
+    logTitle:SetPoint("TOPLEFT", 0, -192)
     logTitle:SetText("HISTORY")
     local logLines = {}
-    for i = 1, 5 do
+    for i = 1, 4 do
         local l = Text(detail, 12, C.dim)
-        l:SetPoint("TOPLEFT", 0, -198 - (i - 1) * 17)
+        l:SetPoint("TOPLEFT", 0, -210 - (i - 1) * 17)
         l:SetPoint("RIGHT", detail, "LEFT", LEFT_W + 40, 0)
         logLines[i] = l
     end
@@ -1037,12 +1041,16 @@ local function BuildItemsPage()
         if (rec.unitValue or 0) > 0 then sub = sub .. "  ·  vendor price " .. S.Money(rec.unitValue) end
         dSub:SetText(sub)
 
+        local listed, known = S.Tracker.Auctions.ListedPrice(rec)
+        local ahLabel = "Sold on the auction house"
+        if (rec.ahPending or 0) > 0 then ahLabel = ahLabel .. Colorize(" (" .. rec.ahPending .. " waiting for mail)", C.faint) end
         local rowsData = {
             { "Sold to vendors", rec.vendorQty, rec.vendorGold },
-            { "Sold on the auction house", rec.ahQty, rec.ahGold },
+            { ahLabel, rec.ahQty, rec.ahGold },
+            { "Listed on the auction house" .. ((not known and (rec.onAH or 0) > 0) and Colorize(" (price unknown)", C.faint) or ""), rec.onAH, (rec.onAH or 0) > 0 and listed or nil },
+            { "In bags or bank", (rec.held or 0) + (rec.stored or 0), nil },
             { "Sold by trade", rec.tradeQty, rec.tradeGold },
             { "Kept at an agreed value", rec.keptQty, rec.keptGold },
-            { "Still to sell (bags, AH, bank)", S.ItemPending(rec), nil },
             { "Passed to another member or alt", rec.transferQty, nil },
             { "Given away or used up", (rec.gaveQty or 0) + (rec.usedQty or 0), nil },
         }
