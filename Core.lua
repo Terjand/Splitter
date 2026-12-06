@@ -53,24 +53,33 @@ end
 
 -- Character names
 --
--- In WoW Forever characters have a first name and a surname. UnitName() then
--- returns the surname as its second value (where other clients put the realm),
--- and some APIs give only the first name. Splitter always uses the whole name,
--- "First Surname-Realm", and matches a first name alone only when it is unique.
+-- In WoW Forever characters have a first name and a surname, and there are no
+-- realm names. UnitName() returns the surname as its second value (where other
+-- clients put the realm), and some APIs give only the first name. Splitter uses
+-- "First Surname" there ("Name-Realm" on clients with realms), and matches a
+-- first name alone only when it is unique.
 
--- "Bob" -> "Bob-MyRealm", "Bob Smith-Other Realm" -> "Bob Smith-OtherRealm"
+-- "Bob-Realm" -> "Bob", "Realm"; "Bob Smith-" -> "Bob Smith", ""; "Bob" -> "Bob", ""
+local function SplitName(name)
+    local base, realm = name:match("^(.-)%-([^%-]*)$")
+    if not base or base == "" then return name, "" end
+    return base, (realm:gsub("%s", ""))
+end
+
+-- The one spelling Splitter uses for a character.
 function S.FullName(name)
-    if not name or name == "" then return nil end
-    local n, r = name:match("^(.-)%-([^%-]+)$")
-    if not n or n == "" then return name .. "-" .. Realm() end
-    return n .. "-" .. (r:gsub("%s", ""))
+    if type(name) ~= "string" or name == "" then return nil end
+    local base, realm = SplitName(name)
+    if realm == "" then realm = Realm() end
+    if realm == "" then return base end
+    return base .. "-" .. realm
 end
 
 function S.ShortName(full)
     if not full then return "?" end
-    local n, r = full:match("^(.-)%-([^%-]+)$")
-    if n and n ~= "" and r == Realm() then return n end
-    return full
+    local base, realm = SplitName(full)
+    if realm == "" or realm == Realm() then return base end
+    return base .. "-" .. realm
 end
 
 function S.HasSurnames()
@@ -105,8 +114,8 @@ end
 
 -- First name and realm, lowercased, and whether the name has a surname.
 local function NameParts(full)
-    local base, realm = full:match("^(.-)%-([^%-]+)$")
-    if not base or base == "" then base, realm = full, Realm() end
+    local base, realm = SplitName(full)
+    if realm == "" then realm = Realm() end
     local first = base:match("^(%S+)") or base
     return first:lower(), realm:lower(), base:find("%s") ~= nil
 end
@@ -255,6 +264,7 @@ function S:CreateSession(sid, name, leader, started)
 end
 
 function S:EnsureMember(session, name)
+    name = S.FullName(name) or name
     local key = S.MatchName(name, session.members)
     if key and key ~= name then
         -- Same character under a shorter name: keep the full one.
@@ -493,57 +503,91 @@ local function ApplyDefaults(dst, src)
     end
 end
 
--- Version 1.0.0 saved Forever characters by first name only, which made every
--- member show up twice. Merge those entries into the full names.
-local function Rename(tbl, old, new)
-    if old ~= new and tbl[old] ~= nil then
-        if tbl[new] == nil then tbl[new] = tbl[old] end
+-- Older versions saved names that did not match each other in Forever: first
+-- names only (1.0.0) and a "-" for the missing realm (1.0.1), so members showed up
+-- twice. This puts every name in one spelling and merges the duplicates. It runs
+-- at every login and changes nothing once the names are clean.
+local function HasSurname(name)
+    return (SplitName(name)):find("%s") ~= nil
+end
+
+local function CanonKeys(tbl, onMerge)
+    local renames = {}
+    for k in pairs(tbl) do
+        local c = S.FullName(k)
+        if c and c ~= k then renames[k] = c end
+    end
+    for old, new in pairs(renames) do
+        local v = tbl[old]
         tbl[old] = nil
+        if tbl[new] == nil then tbl[new] = v elseif onMerge then onMerge(tbl[new], v) end
+    end
+end
+
+local function MergeMember(keep, other)
+    if (other.rev or 0) > (keep.rev or 0) then
+        for k, v in pairs(other) do if k ~= "name" then keep[k] = v end end
     end
 end
 
 function S:MigrateNames()
     local db = self.db
     local me = self:Me()
-    local oldMe = S.FullName((UnitName("player")))
-    if oldMe ~= me then Rename(db.chars, oldMe, me) end
+    local oldMe = S.FullName((UnitName("player"))) -- first name only
+    local function Fix(name)
+        name = S.FullName(name)
+        if name == oldMe then return me end
+        return name
+    end
+
+    CanonKeys(db.chars)
+    if oldMe ~= me and db.chars[oldMe] then db.chars[oldMe] = nil end
+    CanonKeys(db.whisper)
+    for _, o in pairs(db.outbox) do o.to = S.FullName(o.to) or o.to end
+
     for _, s in pairs(db.sessions) do
-        if s.mine == oldMe then s.mine = me end
-        if s.leader == oldMe then s.leader = me end
+        s.mine = Fix(s.mine) or me
+        s.leader = Fix(s.leader)
+        for _, rec in ipairs(s.items or {}) do
+            rec.holder = Fix(rec.holder)
+            rec.member = Fix(rec.member)
+        end
+
+        CanonKeys(s.members, MergeMember)
         if oldMe ~= me and s.members[oldMe] then
             local old = s.members[oldMe]
             s.members[oldMe] = nil
-            if not s.members[me] then old.name = me; s.members[me] = old end
+            if s.members[me] then MergeMember(s.members[me], old) else s.members[me] = old end
         end
-        for _, rec in ipairs(s.items) do
-            if rec.holder == oldMe then rec.holder = me end
-            if rec.member == oldMe then rec.member = me end
-        end
-        -- Peers saved twice: drop the first-name-only entry when a full one exists.
-        for name, m in pairs(s.members) do
-            local base = name:match("^(.-)%-[^%-]+$") or name
-            if not base:find("%s") then
+
+        -- A first name alone, when exactly one member has that first name and a surname.
+        local drop = {}
+        for name in pairs(s.members) do
+            if not HasSurname(name) then
                 local others = {}
-                for k, v in pairs(s.members) do if k ~= name then others[k] = v end end
-                local full = S.MatchName(name, others)
-                if full and full:match("^(.-)%-") and full:match("^(.-)%-"):find("%s") then
-                    local keep = s.members[full]
-                    if (m.rev or 0) > (keep.rev or 0) then
-                        for k, v in pairs(m) do if k ~= "name" then keep[k] = v end end
-                    end
-                    s.members[name] = nil
-                    if s.leader == name then s.leader = full end
+                for k, v in pairs(s.members) do
+                    if k ~= name and HasSurname(k) then others[k] = v end
                 end
+                local full = S.MatchName(name, others)
+                if full then drop[name] = full end
             end
         end
-        if s.final then
-            local merged, seen = {}, {}
+        for name, full in pairs(drop) do
+            if full ~= s.mine then MergeMember(s.members[full], s.members[name]) end
+            s.members[name] = nil
+            if s.leader == name then s.leader = full end
+        end
+        for name, m in pairs(s.members) do m.name = name end
+
+        if s.phase == "closed" and s.final then
+            local rows = 0
+            for _ in pairs(s.members) do rows = rows + 1 end
+            local stale = #(s.final.rows or {}) ~= rows
             for _, r in ipairs(s.final.rows or {}) do
-                if s.members[r.name] and not seen[r.name] then merged[#merged + 1] = r; seen[r.name] = true end
+                if not s.members[r.name] then stale = true end
             end
-            if #merged ~= #(s.final.rows or {}) then s.final = nil end -- recomputed below
+            if stale then s.final = S:ComputeSplit(s) end
         end
-        if s.phase == "closed" and not s.final then s.final = S:ComputeSplit(s) end
     end
 end
 

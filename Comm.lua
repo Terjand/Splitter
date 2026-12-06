@@ -213,7 +213,7 @@ handlers.S = function(sender, sid, leader, started, name)
         return
     end
     if declined[sid] then return end
-    local data = { sid = sid, leader = leader ~= "" and leader or sender, started = N(started), name = name ~= "" and name or "Session" }
+    local data = { sid = sid, leader = S.FullName(leader) or sender, started = N(started), name = name ~= "" and name or "Session" }
     if S.db.askToJoin then
         StaticPopup_Show("SPLITTER_JOIN", S.ShortName(data.leader), data.name, data)
     else
@@ -290,7 +290,7 @@ local function OnAddonMessage(prefix, text, channel, rawSender)
     if prefix ~= PREFIX or not text or not rawSender then return end
     local fields = { strsplit(SEP, text) }
     local kind = table.remove(fields, 1)
-    local sender = table.remove(fields, 1)
+    local sender = S.FullName(table.remove(fields, 1))
     local handler = handlers[kind]
     if not handler or not sender or sender == "" or sender == S:Me() then return end
     S.db.whisper[sender] = rawSender -- this is how the game addresses them

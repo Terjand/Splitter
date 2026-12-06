@@ -1,3 +1,4 @@
 .release/
 *.zip
 .DS_Store
+/Splitter.lua
