@@ -1,6 +1,8 @@
 -- Splitter comms: members tell each other what they made.
 --
--- Messages are short "^"-separated strings on the addon channel:
+-- Messages are short "^"-separated strings on the addon channel. The second
+-- field is always the sender's full name ("First Surname-Realm" in Forever), so
+-- nobody depends on how the game spells the sender's name.
 --   S sid leader started name    a session started (or is still looting)
 --   J sid                        the sender joined
 --   U sid member rev loot vendor ah trade kept unsold pending done
@@ -16,7 +18,7 @@ local S = ns.S
 local Comm = {}
 S.Comm = Comm
 
-local PREFIX = "Splitter1"
+local PREFIX = "Splitter2" -- 1.0.0 used "Splitter1" with first names only
 local SEP = "^"
 
 local queue = {}
@@ -45,11 +47,18 @@ local function Join(...)
     return table.concat(parts, SEP)
 end
 
+-- The name to whisper a member by: how their messages arrived, else their full name.
+local function WhisperTarget(name)
+    return (S.db.whisper and S.db.whisper[name]) or name
+end
+
 -- target nil: the group. Messages wait in a queue so the game's limits are not hit.
 local function Send(msg, target)
     local channel = target and "WHISPER" or GroupChannel()
     if not channel then return end
-    queue[#queue + 1] = { msg = msg, channel = channel, target = target }
+    local kind, rest = msg:match("^(%a)%^?(.*)$")
+    msg = kind .. SEP .. S:Me() .. (rest ~= "" and (SEP .. rest) or "")
+    queue[#queue + 1] = { msg = msg, channel = channel, target = target and WhisperTarget(target) }
 end
 
 local RETRY = {}
@@ -115,7 +124,7 @@ function Comm:SendMembers(s, target)
     for name in pairs(s.members) do
         if not line then
             line = Join("M", s.id, name)
-        elseif #line + #name + 1 > 240 then
+        elseif #line + #name + 1 > 190 then
             Send(line, target)
             line = Join("M", s.id, name)
         else
@@ -136,8 +145,7 @@ function Comm:QueueState(s)
 end
 
 local function InMyGroup(name)
-    local short = Ambiguate(name, "none")
-    return UnitInParty(short) or UnitInRaid(short)
+    return S.UnitFor(name) ~= nil
 end
 
 -- Ask the other members for their totals. With whisper, also members outside the group.
@@ -165,7 +173,7 @@ end
 
 local function RetryOutbox(name)
     for tid, o in pairs(S.db.outbox) do
-        if o.to == name and time() - (o.tried or 0) > 30 then
+        if S.SameCharacter(o.to, name) and time() - (o.tried or 0) > 30 then
             o.tried = time()
             Send(Join("T", o.sid, tid, o.to, o.itemID, o.qty), o.to)
         end
@@ -223,7 +231,7 @@ end
 
 handlers.U = function(sender, sid, member, rev, loot, vendor, ah, trade, kept, unsold, pending, done)
     local s = S:Get(sid)
-    if not s or s.phase == "closed" or member == "" or member == s.mine then return end
+    if not s or s.phase == "closed" or member == "" or S.SameCharacter(member, s.mine) then return end
     local m = S:EnsureMember(s, member)
     if N(rev) <= (m.rev or 0) then return end
     m.rev, m.loot, m.vendor, m.ah, m.trade, m.kept = N(rev), N(loot), N(vendor), N(ah), N(trade), N(kept)
@@ -264,7 +272,7 @@ end
 
 handlers.T = function(sender, sid, tid, to, itemID, qty)
     local s = S:Get(sid)
-    if not s or to ~= S:Me() or s.mine ~= S:Me() then return end
+    if not s or not S.SameCharacter(to, S:Me()) or s.mine ~= S:Me() then return end
     S.db.received = S.db.received or {}
     if not S.db.received[tid] then
         S.db.received[tid] = time()
@@ -277,15 +285,15 @@ handlers.A = function(sender, tid)
     S.db.outbox[tid] = nil
 end
 
-local function OnAddonMessage(prefix, text, channel, sender)
-    if issecretvalue and (issecretvalue(prefix) or issecretvalue(text) or issecretvalue(sender)) then return end
-    if prefix ~= PREFIX or not text or not sender then return end
-    sender = S.FullName(sender)
-    if sender == S:Me() then return end
+local function OnAddonMessage(prefix, text, channel, rawSender)
+    if issecretvalue and (issecretvalue(prefix) or issecretvalue(text) or issecretvalue(rawSender)) then return end
+    if prefix ~= PREFIX or not text or not rawSender then return end
     local fields = { strsplit(SEP, text) }
     local kind = table.remove(fields, 1)
+    local sender = table.remove(fields, 1)
     local handler = handlers[kind]
-    if not handler then return end
+    if not handler or not sender or sender == "" or sender == S:Me() then return end
+    S.db.whisper[sender] = rawSender -- this is how the game addresses them
     if kind == "Q" then fields[2], fields[3] = nil, channel == "WHISPER" end
     handler(sender, unpack(fields, 1, 12))
     RetryOutbox(sender)
@@ -300,7 +308,7 @@ local function SystemFilter(_, _, msg)
     for name, t in pairs(recentWhispers) do
         if GetTime() - t > 5 then
             recentWhispers[name] = nil
-        elseif msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(name) or msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(Ambiguate(name, "none")) then
+        elseif msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(name) or msg == ERR_CHAT_PLAYER_NOT_FOUND_S:format(S.ShortName(name)) then
             return true
         end
     end

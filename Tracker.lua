@@ -296,8 +296,7 @@ local function ItemIDFromLink(link)
 end
 
 local function TradePartner()
-    local name = GetUnitName and GetUnitName("NPC", true)
-    return S.FullName(name)
+    return S.UnitId("NPC")
 end
 
 function T:ReadTrade()
@@ -322,10 +321,11 @@ function T:FinishTrade()
     local units, totalValue, count = {}, 0, 0
     for _, g in ipairs(t.give) do
         Take(g.id, "held", g.count, function(s, rec, n)
-            if s.members[t.partner] and t.partner ~= s.mine then
+            local member = S:FindMember(s, t.partner)
+            if member and member ~= s.mine then
                 Add(rec, "transferQty", n)
-                Log(rec, "Traded to " .. S.ShortName(t.partner) .. " (session member) x" .. n)
-                S.Comm:SendTransfer(s, t.partner, rec.itemID, n)
+                Log(rec, "Traded to " .. S.ShortName(member) .. " (session member) x" .. n)
+                S.Comm:SendTransfer(s, member, rec.itemID, n)
             else
                 local value = (rec.unitValue or 0) * n
                 units[#units + 1] = { s = s, rec = rec, n = n, value = value }
@@ -434,18 +434,20 @@ function T:FinishMail()
     local me = S:Me()
     for _, it in ipairs(out.items) do
         Take(it.id, "held", it.count, function(s, rec, n)
-            if out.to ~= me and S.IsMyCharacter(out.to) then
+            local altName = S.MatchName(out.to, S.db.chars)
+            local member = S:FindMember(s, out.to)
+            if altName and altName ~= me then
                 -- One of your own characters: it keeps following the item for you.
-                local alt = T:Record(s, rec.itemID, rec.link, out.to, rec.member)
+                local alt = T:Record(s, rec.itemID, rec.link, altName, rec.member)
                 Add(alt, "received", n)
                 Add(alt, "held", n)
                 Log(alt, "Received by mail from " .. S.ShortName(me) .. " x" .. n)
                 Add(rec, "transferQty", n)
-                Log(rec, "Mailed to your character " .. S.ShortName(out.to) .. " x" .. n)
-            elseif s.members[out.to] and out.to ~= s.mine then
+                Log(rec, "Mailed to your character " .. S.ShortName(altName) .. " x" .. n)
+            elseif member and member ~= s.mine then
                 Add(rec, "transferQty", n)
-                Log(rec, "Mailed to " .. S.ShortName(out.to) .. " (session member) x" .. n)
-                S.Comm:SendTransfer(s, out.to, rec.itemID, n)
+                Log(rec, "Mailed to " .. S.ShortName(member) .. " (session member) x" .. n)
+                S.Comm:SendTransfer(s, member, rec.itemID, n)
             else
                 Add(rec, "gaveQty", n)
                 Log(rec, "Mailed to " .. S.ShortName(out.to) .. " x" .. n)

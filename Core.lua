@@ -51,31 +51,126 @@ local function Realm()
     return r
 end
 
--- "Bob" -> "Bob-MyRealm", "Bob-Other Realm" -> "Bob-OtherRealm"
+-- Character names
+--
+-- In WoW Forever characters have a first name and a surname. UnitName() then
+-- returns the surname as its second value (where other clients put the realm),
+-- and some APIs give only the first name. Splitter always uses the whole name,
+-- "First Surname-Realm", and matches a first name alone only when it is unique.
+
+-- "Bob" -> "Bob-MyRealm", "Bob Smith-Other Realm" -> "Bob Smith-OtherRealm"
 function S.FullName(name)
     if not name or name == "" then return nil end
-    local n, r = name:match("^([^%-]+)%-(.+)$")
-    if not n then return name .. "-" .. Realm() end
-    return n .. "-" .. r:gsub("%s", "")
+    local n, r = name:match("^(.-)%-([^%-]+)$")
+    if not n or n == "" then return name .. "-" .. Realm() end
+    return n .. "-" .. (r:gsub("%s", ""))
 end
 
 function S.ShortName(full)
     if not full then return "?" end
-    local n, r = full:match("^([^%-]+)%-(.+)$")
-    if n and r == Realm() then return n end
+    local n, r = full:match("^(.-)%-([^%-]+)$")
+    if n and n ~= "" and r == Realm() then return n end
     return full
 end
 
-function S.Me()
-    if not S.me then
-        local n = UnitName("player")
-        S.me = n .. "-" .. Realm()
+function S.HasSurnames()
+    if S.surnames == nil then
+        local _, second = UnitName("player")
+        S.surnames = (second ~= nil and second ~= "")
     end
+    return S.surnames
+end
+
+-- Full name of a unit ("player", "party1", "NPC" for the trade partner...).
+function S.UnitId(unit)
+    if not UnitExists(unit) then return nil end
+    local first, second = UnitName(unit)
+    local full = (GetUnitName and GetUnitName(unit, true)) or first
+    if not full or full == "" then return nil end
+    if S.HasSurnames() and second and second ~= "" and not full:find(second, 1, true) then
+        local base, realm = full:match("^(.-)%-([^%-]+)$")
+        if base and base ~= "" then
+            full = base .. " " .. second .. "-" .. realm
+        else
+            full = full .. " " .. second
+        end
+    end
+    return S.FullName(full)
+end
+
+function S.Me()
+    if not S.me then S.me = S.UnitId("player") or S.FullName(UnitName("player")) end
     return S.me
 end
 
+-- First name and realm, lowercased, and whether the name has a surname.
+local function NameParts(full)
+    local base, realm = full:match("^(.-)%-([^%-]+)$")
+    if not base or base == "" then base, realm = full, Realm() end
+    local first = base:match("^(%S+)") or base
+    return first:lower(), realm:lower(), base:find("%s") ~= nil
+end
+
+-- Finds the key in tbl that means the same character as name. Exact match
+-- first, then ignoring case, then a first name without surname if it is unique.
+function S.MatchName(name, tbl)
+    if not name or not tbl then return nil end
+    name = S.FullName(name)
+    if tbl[name] ~= nil then return name end
+    local lower = name:lower()
+    for k in pairs(tbl) do
+        if type(k) == "string" and k:lower() == lower then return k end
+    end
+    local f, r, hasSurname = NameParts(name)
+    local found
+    for k in pairs(tbl) do
+        if type(k) == "string" then
+            local kf, kr, kHasSurname = NameParts(k)
+            if kf == f and kr == r and (not hasSurname or not kHasSurname) then
+                if found then return nil end -- two candidates: don't guess
+                found = k
+            end
+        end
+    end
+    return found
+end
+
+function S.SameCharacter(a, b)
+    if not a or not b then return false end
+    return S.MatchName(a, { [b] = true }) ~= nil
+end
+
+function S:FindMember(session, name)
+    return S.MatchName(name, session.members)
+end
+
 function S.IsMyCharacter(full)
-    return full and S.db and S.db.chars[full] ~= nil
+    return S.db and S.MatchName(full, S.db.chars) ~= nil
+end
+
+-- Group members by full name -> unit token.
+function S.GroupUnits()
+    local units = {}
+    if IsInRaid() then
+        for i = 1, GetNumGroupMembers() do
+            local id = S.UnitId("raid" .. i)
+            if id then units[id] = "raid" .. i end
+        end
+    else
+        for i = 1, 4 do
+            local id = S.UnitId("party" .. i)
+            if id then units[id] = "party" .. i end
+        end
+    end
+    local me = S.Me()
+    units[me] = "player"
+    return units
+end
+
+function S.UnitFor(name)
+    local units = S.GroupUnits()
+    local key = S.MatchName(name, units)
+    return key and units[key]
 end
 
 -- Vendor price of one item (link or itemID). Returns nil while the item is not cached.
@@ -160,6 +255,21 @@ function S:CreateSession(sid, name, leader, started)
 end
 
 function S:EnsureMember(session, name)
+    local key = S.MatchName(name, session.members)
+    if key and key ~= name then
+        -- Same character under a shorter name: keep the full one.
+        local _, _, newFull = NameParts(name)
+        local _, _, oldFull = NameParts(key)
+        if newFull and not oldFull and key ~= session.mine then
+            local m = session.members[key]
+            session.members[key] = nil
+            m.name = name
+            session.members[name] = m
+            if session.leader == key then session.leader = name end
+            key = name
+        end
+        return session.members[key]
+    end
     if not session.members[name] then session.members[name] = NewMember(name) end
     return session.members[name]
 end
@@ -383,6 +493,60 @@ local function ApplyDefaults(dst, src)
     end
 end
 
+-- Version 1.0.0 saved Forever characters by first name only, which made every
+-- member show up twice. Merge those entries into the full names.
+local function Rename(tbl, old, new)
+    if old ~= new and tbl[old] ~= nil then
+        if tbl[new] == nil then tbl[new] = tbl[old] end
+        tbl[old] = nil
+    end
+end
+
+function S:MigrateNames()
+    local db = self.db
+    local me = self:Me()
+    local oldMe = S.FullName((UnitName("player")))
+    if oldMe ~= me then Rename(db.chars, oldMe, me) end
+    for _, s in pairs(db.sessions) do
+        if s.mine == oldMe then s.mine = me end
+        if s.leader == oldMe then s.leader = me end
+        if oldMe ~= me and s.members[oldMe] then
+            local old = s.members[oldMe]
+            s.members[oldMe] = nil
+            if not s.members[me] then old.name = me; s.members[me] = old end
+        end
+        for _, rec in ipairs(s.items) do
+            if rec.holder == oldMe then rec.holder = me end
+            if rec.member == oldMe then rec.member = me end
+        end
+        -- Peers saved twice: drop the first-name-only entry when a full one exists.
+        for name, m in pairs(s.members) do
+            local base = name:match("^(.-)%-[^%-]+$") or name
+            if not base:find("%s") then
+                local others = {}
+                for k, v in pairs(s.members) do if k ~= name then others[k] = v end end
+                local full = S.MatchName(name, others)
+                if full and full:match("^(.-)%-") and full:match("^(.-)%-"):find("%s") then
+                    local keep = s.members[full]
+                    if (m.rev or 0) > (keep.rev or 0) then
+                        for k, v in pairs(m) do if k ~= "name" then keep[k] = v end end
+                    end
+                    s.members[name] = nil
+                    if s.leader == name then s.leader = full end
+                end
+            end
+        end
+        if s.final then
+            local merged, seen = {}, {}
+            for _, r in ipairs(s.final.rows or {}) do
+                if s.members[r.name] and not seen[r.name] then merged[#merged + 1] = r; seen[r.name] = true end
+            end
+            if #merged ~= #(s.final.rows or {}) then s.final = nil end -- recomputed below
+        end
+        if s.phase == "closed" and not s.final then s.final = S:ComputeSplit(s) end
+    end
+end
+
 local function InitDB()
     SplitterDB = SplitterDB or {}
     local db = SplitterDB
@@ -390,7 +554,9 @@ local function InitDB()
     db.sessions = db.sessions or {}
     db.chars = db.chars or {}
     db.outbox = db.outbox or {} -- item transfers to other members not confirmed yet
+    db.whisper = db.whisper or {} -- full name -> name to whisper
     S.db = db
+    S:MigrateNames()
     db.chars[S:Me()] = { class = select(2, UnitClass("player")) }
 
     -- Pick the newest open session to show.

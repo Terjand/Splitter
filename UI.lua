@@ -496,8 +496,8 @@ local function ClassColored(full)
     local info = S.db.chars[full]
     local class = info and info.class
     if not class then
-        local unit = Ambiguate(full, "none")
-        if UnitExists(unit) then class = select(2, UnitClass(unit)) end
+        local unit = S.UnitFor(full)
+        if unit then class = select(2, UnitClass(unit)) end
     end
     local color = class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]
     if color then return string.format("|c%s%s|r", color.colorStr, name) end
