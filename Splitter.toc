@@ -1,0 +1,14 @@
+## Interface: 16001
+## Title: Splitter
+## Notes: Tracks the loot and gold each group member makes in a session, follows every item until it is sold, and splits the profit evenly.
+## Version: @project-version@
+## SavedVariables: SplitterDB
+## OptionalDeps: EllesmereUI
+## IconTexture: Interface\Icons\INV_Misc_Coin_02
+## AddonCompartmentFunc: Splitter_OnAddonCompartmentClick
+
+Core.lua
+Tracker.lua
+Comm.lua
+UI.lua
+MinimapButton.lua

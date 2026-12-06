@@ -1,0 +1,7 @@
+package-as: Splitter
+
+ignore:
+  - README.md
+  - .github
+  - media/icon.png
+  - tools
