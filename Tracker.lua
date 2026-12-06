@@ -514,11 +514,20 @@ function OnMailItemArrived(itemID, n)
     local k = math.min(n, (returnable[itemID] or 0) - (returned[itemID] or 0))
     if k <= 0 then return end
     returned[itemID] = (returned[itemID] or 0) + k
-    Take(itemID, "onAH", k, function(s, rec, m)
+    local taken = Take(itemID, "onAH", k, function(s, rec, m)
         Add(rec, "held", m)
         T.Auctions:Returned(rec, m)
         Log(rec, "Came back from the auction house x" .. m)
     end)
+    -- More came back than was listed: part of a stack had been counted as sold.
+    local rest = k - taken
+    if rest > 0 then
+        for _, pair in ipairs(Records(function(rec) return rec.itemID == itemID end, "ahPending")) do
+            if rest <= 0 then break end
+            local n = T.Auctions:Unsell(pair[2], rest, "returned")
+            if n > 0 then rest = rest - n; S:Changed(pair[1]) end
+        end
+    end
 end
 
 local function OnAutoLoot(i)

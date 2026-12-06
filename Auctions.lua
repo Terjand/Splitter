@@ -8,8 +8,11 @@
 --   done:     the sale mail arrived; gold is the real amount
 --   returned: expired or cancelled, back in the bags
 --
--- Sales are noticed by the "A buyer has been found" message, by the list of your
--- auctions when the auction house is open, and by the sale mail.
+-- Sales are counted as soon as a buyer is found (the "A buyer has been found"
+-- message), and also noticed in the list of your auctions when the auction house
+-- is open and in the sale mail. The message does not say how many sold, so a
+-- stack counts as sold in full; if part of it did not sell, the auction list or
+-- the returned items put it back.
 local ADDON_NAME, ns = ...
 local S = ns.S
 local T = S.Tracker
@@ -236,6 +239,29 @@ function A:Settle(name, count, unit)
     return count
 end
 
+-- Undo a sale that was counted too early (part of a stack did not sell).
+-- to = "active" (still on the auction house) or "returned" (back in the bags).
+function A:Unsell(rec, n, to)
+    local est = 0
+    local moved = Move(rec, "sold", math.min(n, rec.ahPending or 0), to, function(l, k)
+        est = est + (l.est or 0)
+        l.est, l.soldAt = nil, nil
+    end)
+    if moved > 0 then
+        rec.ahPending = rec.ahPending - moved
+        rec.ahQty = (rec.ahQty or 0) - moved
+        rec.ahGold = (rec.ahGold or 0) - est
+        if to == "active" then
+            Add(rec, "onAH", moved)
+            T.Log(rec, "Still on the auction house x" .. moved .. " (counted as sold too early)")
+        else
+            Add(rec, "held", moved)
+            T.Log(rec, "Came back from the auction house x" .. moved .. " (had been counted as sold)")
+        end
+    end
+    return moved
+end
+
 -- A sale found only through its mail (no earlier notice): close the listings too.
 function A:SoldByMail(rec, n, unit)
     Move(rec, "active", n, "done", function(l, k)
@@ -268,9 +294,21 @@ local function OnSystemMessage(msg)
     local pattern = Pattern(ERR_AUCTION_SOLD_S or "A buyer has been found for your auction of %s.")
     local name = pattern and msg:match(pattern)
     if not name then return end
-    -- The message does not say how many sold, so only single items are marked here.
-    -- Stacks are handled by the auction list and the sale mail.
-    A:MarkSold(ByName(name), 1, function(l) return l.qty == 1 end)
+    name = name:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|c%w+:", ""):gsub("|H.-|h%[?(.-)%]?|h", "%1"):gsub("|r", "")
+    local base, n = name:match("^(.-) x(%d+)$")
+    if not base then base, n = name:match("^(.-) %((%d+)%)$") end
+    if base then name = base end
+    n = tonumber(n)
+    if not n then
+        -- How many is not in the message: count the oldest listing of it as sold.
+        for _, pair in ipairs(MyRecords(ByName(name))) do
+            for _, l in ipairs(Sync(pair[2])) do
+                if l.status == "active" then n = l.qty break end
+            end
+            if n then break end
+        end
+    end
+    if n then A:MarkSold(ByName(name), n) end
 end
 
 ---------------------------------------------------------------------------
@@ -281,23 +319,46 @@ local SOLD = Enum and Enum.AuctionStatus and Enum.AuctionStatus.Sold or 1
 
 function A:ReadOwned()
     if not C_AuctionHouse or not C_AuctionHouse.GetNumOwnedAuctions then return end
-    local sold, singles = {}, {}
+    local sold, active, singles = {}, {}, {}
     for i = 1, C_AuctionHouse.GetNumOwnedAuctions() do
         local info = C_AuctionHouse.GetOwnedAuctionInfo(i)
         local id = info and info.itemKey and info.itemKey.itemID
         if id then
             if info.status == SOLD then
                 sold[id] = (sold[id] or 0) + (info.quantity or 1)
-            elseif (info.quantity or 1) == 1 and info.buyoutAmount then
-                singles[id] = singles[id] or {}
-                table.insert(singles[id], info.buyoutAmount)
+            else
+                active[id] = (active[id] or 0) + (info.quantity or 1)
+                if (info.quantity or 1) == 1 and info.buyoutAmount then
+                    singles[id] = singles[id] or {}
+                    table.insert(singles[id], info.buyoutAmount)
+                end
             end
         end
     end
-    for id, qty in pairs(sold) do
-        local pending = 0
-        for _, pair in ipairs(MyRecords(ByID(id))) do pending = pending + (pair[2].ahPending or 0) end
-        if qty > pending then A:MarkSold(ByID(id), qty - pending) end
+    local ids = {}
+    for id in pairs(sold) do ids[id] = true end
+    for id in pairs(active) do ids[id] = true end
+    for id in pairs(ids) do
+        local records = MyRecords(ByID(id))
+        local pending, onAH = 0, 0
+        for _, pair in ipairs(records) do
+            pending = pending + (pair[2].ahPending or 0)
+            onAH = onAH + (pair[2].onAH or 0)
+        end
+        local soldQty, activeQty = sold[id] or 0, active[id] or 0
+        if soldQty > pending then
+            A:MarkSold(ByID(id), soldQty - pending)
+        elseif activeQty > onAH and pending > soldQty then
+            -- Counted a whole stack as sold, but part of it is still listed.
+            local back = math.min(activeQty - onAH, pending - soldQty)
+            local touched = {}
+            for i = #records, 1, -1 do
+                if back <= 0 then break end
+                local n = A:Unsell(records[i][2], back, "active")
+                if n > 0 then back = back - n; touched[records[i][1]] = true end
+            end
+            for s in pairs(touched) do S:Changed(s) end
+        end
     end
     -- Fill in prices we missed when the item was posted.
     for id, prices in pairs(singles) do
