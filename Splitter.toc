@@ -6,6 +6,7 @@
 ## OptionalDeps: EllesmereUI
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 ## AddonCompartmentFunc: Splitter_OnAddonCompartmentClick
+## X-Wago-ID: QKyqX7K7
 
 Core.lua
 Tracker.lua
