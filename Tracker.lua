@@ -50,11 +50,12 @@ local function Scan()
     local counts, values, links, info = {}, {}, {}, {}
     local function Add(itemID, link, count, quality, bound, noValue)
         counts[itemID] = (counts[itemID] or 0) + count
-        local price = (link and S.SellPrice(link)) or S.SellPrice(itemID) or 0
+        local known = (link and S.SellPrice(link)) or S.SellPrice(itemID) -- nil while not cached
+        local price = known or 0
         values[itemID] = (values[itemID] or 0) + price * count
         links[itemID] = links[itemID] or link
         if not info[itemID] then
-            info[itemID] = { quality = quality or 1, bound = bound, noValue = noValue, price = price }
+            info[itemID] = { quality = quality or 1, bound = bound, noValue = noValue, price = price, priceKnown = known ~= nil }
         end
     end
 
@@ -80,9 +81,33 @@ end
 local function Trackable(info)
     if not info then return false end
     if (info.quality or 0) < (S.db.minQuality or 0) then return false end
-    -- Soulbound items without a vendor price (quest items, hearthstones...) are not loot.
-    if info.noValue and info.bound then return false end
+    -- Items worth nothing (conjured food and water, quest items, hearthstones...) are not loot.
+    if info.noValue then return false end
+    if info.priceKnown and info.price == 0 then return false end
     return true
+end
+
+-- Removes items worth nothing from open sessions (recorded by older versions).
+-- An item whose price is not loaded yet is kept until the next check.
+function T:DropWorthless()
+    if not S.db then return end
+    for _, s in pairs(S.db.sessions) do
+        if s.phase ~= "closed" then
+            local keep, dropped = {}, false
+            for _, rec in ipairs(s.items) do
+                local price = S.SellPrice(rec.link or rec.itemID)
+                if price == 0 and S.ItemGold(rec) == 0 and (rec.onAH or 0) == 0 and (rec.ahPending or 0) == 0 then
+                    dropped = true
+                else
+                    keep[#keep + 1] = rec
+                end
+            end
+            if dropped then
+                s.items = keep
+                S:Changed(s)
+            end
+        end
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -669,6 +694,7 @@ function T:Init()
 
     T.Auctions:Init()
     lastMoney = GetMoney()
+    C_Timer.After(10, function() T:DropWorthless() end)
 end
 
 frame:SetScript("OnEvent", function(self, event, ...)

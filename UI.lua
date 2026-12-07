@@ -1376,6 +1376,7 @@ end
 function S:ToggleUI()
     if not self.db then return end
     if not frame then CreateMainFrame() end
+    if not frame:IsShown() then self.Tracker:DropWorthless() end
     frame:SetShown(not frame:IsShown())
 end
 
