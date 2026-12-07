@@ -12,6 +12,8 @@
 --   M sid name,name,...          members of the session
 --   T sid tid to itemID qty      (whisper) I gave you session loot, follow it
 --   A tid                        (whisper) got it
+--   L sid member rev part parts id:qty:gold:held:onAH:mail,...
+--                                a member's items, split over several messages
 local ADDON_NAME, ns = ...
 local S = ns.S
 
@@ -26,6 +28,9 @@ local tokens, MAX_TOKENS = 6, 6
 local pendingState = {}
 local declined = {}
 local recentWhispers = {}
+local pendingLoot = {}
+local lootBuffers = {}
+local lastLoot = {}
 
 ---------------------------------------------------------------------------
 -- Sending
@@ -53,12 +58,20 @@ local function WhisperTarget(name)
 end
 
 -- target nil: the group. Messages wait in a queue so the game's limits are not hit.
-local function Send(msg, target)
+-- tag: a newer message with the same tag replaces older ones still waiting.
+local function Send(msg, target, tag)
     local channel = target and "WHISPER" or GroupChannel()
     if not channel then return end
     local kind, rest = msg:match("^(%a)%^?(.*)$")
     msg = kind .. SEP .. S:Me() .. (rest ~= "" and (SEP .. rest) or "")
-    queue[#queue + 1] = { msg = msg, channel = channel, target = target and WhisperTarget(target) }
+    queue[#queue + 1] = { msg = msg, channel = channel, target = target and WhisperTarget(target), tag = tag }
+end
+
+local function DropQueued(tag, target)
+    target = target and WhisperTarget(target)
+    for i = #queue, 1, -1 do
+        if queue[i].tag == tag and queue[i].target == target then table.remove(queue, i) end
+    end
 end
 
 local RETRY = {}
@@ -134,14 +147,89 @@ function Comm:SendMembers(s, target)
     if line then Send(line, target) end
 end
 
+-- Our items in a session, one entry per item: {itemID, qty, gold, held, onAH, mail}.
+function Comm.MyLoot(s)
+    local byID, list = {}, {}
+    for _, rec in ipairs(s.items) do
+        if rec.member == s.mine and not rec.excluded then
+            local e = byID[rec.itemID]
+            if not e then
+                e = { rec.itemID, 0, 0, 0, 0, 0 }
+                byID[rec.itemID] = e
+                list[#list + 1] = e
+            end
+            e[2] = e[2] + (rec.looted or 0) + (rec.received or 0)
+            e[3] = e[3] + S.ItemGold(rec)
+            e[4] = e[4] + (rec.held or 0) + (rec.stored or 0)
+            e[5] = e[5] + (rec.onAH or 0)
+            e[6] = e[6] + (rec.ahPending or 0)
+        end
+    end
+    table.sort(list, function(a, b) return a[1] < b[1] end)
+    return list
+end
+
+local function EncodeLoot(list)
+    local out = {}
+    for i, e in ipairs(list) do
+        out[i] = string.format("%d:%d:%d:%d:%d:%d", e[1], e[2], math.floor(e[3]), e[4], e[5], e[6])
+    end
+    return out
+end
+
+-- Sends a member's item list in as many messages as it needs.
+local function SendLoot(s, name, rev, entries, target)
+    local tag = "L" .. s.id .. name
+    DropQueued(tag, target)
+    local head = 2 + #S:Me() + #s.id + #name + #tostring(rev) + 12
+    local parts, line = {}, nil
+    for _, e in ipairs(entries) do
+        if line and head + #line + 1 + #e > 250 then
+            parts[#parts + 1] = line
+            line = nil
+        end
+        line = line and (line .. "," .. e) or e
+    end
+    parts[#parts + 1] = line or ""
+    for i, p in ipairs(parts) do
+        Send(Join("L", s.id, name, rev, i, #parts, p), target, tag)
+    end
+end
+
+-- Our item list, when it changed since we last sent it (or always, with force).
+function Comm:SendLoot(s, target, force)
+    local m = Mine(s)
+    if not m then return end
+    local entries = EncodeLoot(Comm.MyLoot(s))
+    local key = table.concat(entries, ",")
+    if key ~= m.lootKey then
+        m.lootKey = key
+        m.lootRev = (m.lootRev or 0) + 1
+    elseif not force and lastLoot[s.id] == key then
+        return
+    end
+    if not target then lastLoot[s.id] = key end
+    SendLoot(s, s.mine, m.lootRev, entries, target)
+end
+
 -- Sends our totals a moment after the last change, so a burst of sales is one message.
+-- The item list follows less often: it can take several messages.
 function Comm:QueueState(s)
-    if not Mine(s) or pendingState[s.id] then return end
-    pendingState[s.id] = true
-    C_Timer.After(2, function()
-        pendingState[s.id] = nil
-        if GroupChannel() then Comm:SendState(s) end
-    end)
+    if not Mine(s) then return end
+    if not pendingState[s.id] then
+        pendingState[s.id] = true
+        C_Timer.After(2, function()
+            pendingState[s.id] = nil
+            if GroupChannel() then Comm:SendState(s) end
+        end)
+    end
+    if not pendingLoot[s.id] then
+        pendingLoot[s.id] = true
+        C_Timer.After(8, function()
+            pendingLoot[s.id] = nil
+            if GroupChannel() then Comm:SendLoot(s) end
+        end)
+    end
 end
 
 local function InMyGroup(name)
@@ -153,6 +241,7 @@ function Comm:RequestSync(s, manual)
     if GroupChannel() then
         Send(Join("Q", s.id))
         Comm:SendState(s)
+        Comm:SendLoot(s)
     end
     if manual then
         for name in pairs(s.members) do
@@ -254,10 +343,12 @@ handlers.Q = function(sender, sid, _, whispered)
     C_Timer.After(math.random() * 1.5, function()
         Comm:SendState(s, target)
         Comm:SendMembers(s, target)
+        Comm:SendLoot(s, target, true)
         -- Pass on what we know about members who are not here to answer themselves.
         for name, m in pairs(s.members) do
             if name ~= s.mine and name ~= sender and (m.rev or 0) > 0 and not InMyGroup(name) then
                 Send(StateMessage(s, m), target)
+                if m.items and (m.lootRev or 0) > 0 then SendLoot(s, name, m.lootRev, EncodeLoot(m.items), target) end
             end
         end
     end)
@@ -267,6 +358,36 @@ handlers.M = function(sender, sid, list)
     local s = S:Get(sid)
     if not s or not list then return end
     for name in list:gmatch("[^,]+") do S:EnsureMember(s, name) end
+    S:RefreshUI()
+end
+
+handlers.L = function(sender, sid, member, rev, part, parts, list)
+    local s = S:Get(sid)
+    if not s or s.phase == "closed" or not member or member == "" or S.SameCharacter(member, s.mine) then return end
+    local m = S:EnsureMember(s, member)
+    rev, part, parts = N(rev), N(part), N(parts)
+    if rev <= (m.lootRev or 0) or part < 1 or part > parts or parts > 200 then return end
+    local key = sid .. "\0" .. m.name
+    local buf = lootBuffers[key]
+    if not buf or buf.rev < rev then
+        buf = { rev = rev, parts = parts, got = 0, data = {} }
+        lootBuffers[key] = buf
+    elseif buf.rev > rev then
+        return
+    end
+    if buf.data[part] then return end
+    buf.data[part] = list or ""
+    buf.got = buf.got + 1
+    if buf.got < buf.parts then return end
+    lootBuffers[key] = nil
+    local items = {}
+    for i = 1, buf.parts do
+        for entry in buf.data[i]:gmatch("[^,]+") do
+            local id, qty, gold, held, ah, mail = strsplit(":", entry)
+            if N(id) > 0 then items[#items + 1] = { N(id), N(qty), N(gold), N(held), N(ah), N(mail) } end
+        end
+    end
+    m.items, m.lootRev = items, rev
     S:RefreshUI()
 end
 

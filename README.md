@@ -16,6 +16,8 @@ A World of Warcraft: Forever addon that tracks what each group member makes duri
    - used up, disenchanted or given away (counts as nothing)
 4. **Split.** Members' addons share their totals with each other. The Session page shows what each person made, the even share, and who pays whom. Click **I'm done selling** when you're finished and **Close** to save the result in History.
 
+**My loot** lists your own items and what happened to each one. **All loot** lists every member's items, who looted them, what they sold for, and what is still to sell. Members share their item lists automatically.
+
 Items not sold yet can count at their vendor price until they sell (Settings → Count unsold items).
 
 Only players running Splitter take part in the split.

@@ -1078,6 +1078,163 @@ local function BuildItemsPage()
 end
 
 ---------------------------------------------------------------------------
+-- All loot page: every member's items
+---------------------------------------------------------------------------
+
+local function ItemLink(itemID, link)
+    if link then return link end
+    local GetInfo = C_Item and C_Item.GetItemInfo or GetItemInfo
+    local _, l = GetInfo(itemID)
+    return l or S.ItemName(itemID) or ("item " .. itemID)
+end
+
+-- What another member reported for an item: {itemID, qty, gold, held, onAH, mail}.
+local function SummaryStatus(e)
+    local parts = {}
+    if e[4] > 0 then parts[#parts + 1] = e[4] .. " to sell" end
+    if e[5] > 0 then parts[#parts + 1] = e[5] .. " on AH" end
+    if e[6] > 0 then parts[#parts + 1] = e[6] .. " sold, gold in mail" end
+    local text = table.concat(parts, "  ·  ")
+    if e[4] + e[5] == 0 then text = Colorize(e[3] > 0 and "sold" or "done", C.faint) end
+    return text
+end
+
+local function GroupItems(s, filter)
+    local list = {}
+    if not s then return list end
+    local function Add(row)
+        if filter == "all" or (filter == "pending" and row.pending) or (filter == "done" and not row.pending) then
+            list[#list + 1] = row
+        end
+    end
+    for _, rec in ipairs(s.items) do
+        if rec.member == s.mine and not rec.excluded then
+            Add({
+                member = s.mine, itemID = rec.itemID, link = rec.link, rec = rec,
+                qty = (rec.looted or 0) + (rec.received or 0), gold = S.ItemGold(rec),
+                pending = S.ItemPending(rec) > 0, status = ItemStatus(rec),
+            })
+        end
+    end
+    for name, m in pairs(s.members) do
+        if name ~= s.mine and m.items then
+            for _, e in ipairs(m.items) do
+                Add({
+                    member = name, itemID = e[1], qty = e[2], gold = e[3],
+                    pending = e[4] + e[5] > 0, status = SummaryStatus(e),
+                })
+            end
+        end
+    end
+    for _, row in ipairs(list) do row.name = S.ItemName(row.itemID, row.link) or "" end
+    table.sort(list, function(a, b)
+        if a.pending ~= b.pending then return a.pending end
+        if a.name ~= b.name then return a.name < b.name end
+        return a.member < b.member
+    end)
+    return list
+end
+
+local function BuildGroupPage()
+    local body, page = NewPage("group", "All loot")
+
+    local filterLbl = Text(body, 12, C.faint)
+    filterLbl:SetPoint("TOPLEFT", 0, -9)
+    filterLbl:SetText("SHOW")
+    local filter = Segmented(body, 50, 0, 330, {
+        { label = "All", value = "all" }, { label = "Still to sell", value = "pending" }, { label = "Done", value = "done" },
+    }, function(v) S.db.groupFilter = v; S:RefreshUI() end)
+    local summary = Text(body, 12, C.dim)
+    summary:SetPoint("TOPRIGHT", 0, -9)
+    summary:SetJustifyH("RIGHT")
+
+    local items = List(body, -40, ITEM_ROW * 15 + 2, ITEM_ROW, function(parent, i)
+        local r = BaseRow(parent, i, true)
+        r.icon = r:CreateTexture(nil, "ARTWORK")
+        r.icon:SetSize(20, 20)
+        r.icon:SetPoint("LEFT", 12, 0)
+        r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        r.name = Text(r, 13, C.text)
+        r.name:SetPoint("LEFT", r.icon, "RIGHT", 10, 0)
+        r.name:SetWidth(195)
+        r.name:SetWordWrap(false)
+        r.member = Text(r, 12, C.text)
+        r.member:SetPoint("LEFT", 250, 0)
+        r.member:SetWidth(100)
+        r.member:SetWordWrap(false)
+        r.status = Text(r, 12, C.dim)
+        r.status:SetPoint("LEFT", 355, 0)
+        r.status:SetWidth(170)
+        r.status:SetWordWrap(false)
+        r.gold = Text(r, 13, C.text)
+        r.gold:SetPoint("RIGHT", -12, 0)
+        r.gold:SetJustifyH("RIGHT")
+        r:SetScript("OnClick", function(self)
+            if self.row and self.row.rec then
+                selectedItem = self.row.rec
+                S.db.itemFilter = "all"
+                ShowPage("items")
+            end
+        end)
+        r:SetScript("OnEnter", function(self)
+            self.hover:Show()
+            if not self.row then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            if self.row.link then GameTooltip:SetHyperlink(self.row.link) else GameTooltip:SetItemByID(self.row.itemID) end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Looted by " .. ClassColored(self.row.member), 1, 1, 1)
+            if self.row.rec then GameTooltip:AddLine("Click to open it in My loot.", 0.6, 0.6, 0.6) end
+            GameTooltip:Show()
+        end)
+        r:SetScript("OnLeave", function(self) self.hover:Hide(); GameTooltip:Hide() end)
+        return r
+    end, "No loot yet.")
+
+    local note = Text(body, 12, C.faint)
+    note:SetPoint("TOPLEFT", 0, -40 - ITEM_ROW * 15 - 14)
+    note:SetPoint("RIGHT", 0, 0)
+    note:SetWordWrap(true)
+    note:SetText("Other members' items come from their Splitter, and update a few seconds after they change. Members on Splitter 1.1.1 or older don't share their items.")
+
+    -- Item names load in the background: redraw when they arrive.
+    local waiting
+    page:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+    page:SetScript("OnEvent", function()
+        if waiting or not page:IsShown() then return end
+        waiting = true
+        C_Timer.After(0.5, function() waiting = nil; S:RefreshUI() end)
+    end)
+
+    AddRefresher(function()
+        if not page:IsShown() then return end
+        local s = Selected()
+        page.subtitle:SetText(s and (s.name .. "  ·  everything the group looted") or "No session selected.")
+        S.db.groupFilter = S.db.groupFilter or "all"
+        filter:SetValue(S.db.groupFilter)
+
+        local all = GroupItems(s, "all")
+        local toSell, gold = 0, 0
+        for _, row in ipairs(all) do
+            if row.pending then toSell = toSell + 1 end
+            gold = gold + row.gold
+        end
+        summary:SetText(#all > 0 and string.format("%d items  ·  %d still to sell  ·  %s", #all, toSell, S.Money(gold)) or "")
+
+        local list = GroupItems(s, S.db.groupFilter)
+        items:SetData(#list, function(r, i)
+            local row = list[i]
+            r.row = row
+            r.icon:SetTexture(C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(row.itemID) or GetItemIcon(row.itemID))
+            r.name:SetText(ItemLink(row.itemID, row.link) .. (row.qty > 1 and Colorize("  x" .. row.qty, C.dim) or ""))
+            r.name:SetAlpha(row.pending and 1 or 0.55)
+            r.member:SetText(ClassColored(row.member))
+            r.status:SetText(row.status)
+            r.gold:SetText(row.gold > 0 and S.Money(row.gold) or Colorize("-", C.faint))
+        end)
+    end)
+end
+
+---------------------------------------------------------------------------
 -- History page
 ---------------------------------------------------------------------------
 
@@ -1302,8 +1459,9 @@ local function CreateMainFrame()
 
     NavButton(sidebar, 1, "session", "Session")
     NavButton(sidebar, 2, "items", "My loot")
-    NavButton(sidebar, 3, "history", "History")
-    NavButton(sidebar, 4, "settings", "Settings")
+    NavButton(sidebar, 3, "group", "All loot")
+    NavButton(sidebar, 4, "history", "History")
+    NavButton(sidebar, 5, "settings", "Settings")
 
     -- Status block at the bottom of the sidebar
     local status = CreateFrame("Frame", nil, sidebar)
@@ -1350,6 +1508,7 @@ local function CreateMainFrame()
 
     BuildSessionPage()
     BuildItemsPage()
+    BuildGroupPage()
     BuildHistoryPage()
     BuildSettingsPage()
 
