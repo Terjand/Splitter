@@ -189,6 +189,26 @@ function S.SellPrice(item)
     return price
 end
 
+-- An item name without colours or links, for comparing names from mail and chat.
+function S.CleanName(name)
+    if type(name) ~= "string" then return nil end
+    name = name:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|c%w+:", ""):gsub("|H.-|h%[?(.-)%]?|h", "%1"):gsub("|r", "")
+    return (name:gsub("^%s+", ""):gsub("%s+$", ""):lower())
+end
+
+-- Does this record hold the item called name?
+function S.IsItemNamed(rec, name)
+    name = S.CleanName(name)
+    if not name or name == "" then return false end
+    if S.CleanName(rec.name) == name then return true end
+    local current = S.ItemName(rec.itemID, rec.link)
+    if current and S.CleanName(current) == name then
+        rec.name = current
+        return true
+    end
+    return false
+end
+
 function S.ItemName(itemID, link)
     local GetInfo = C_Item and C_Item.GetItemInfo or GetItemInfo
     local name = GetInfo(link or itemID)
@@ -357,7 +377,7 @@ function S.ItemGold(rec)
 end
 
 function S.ItemPending(rec)
-    return (rec.held or 0) + (rec.onAH or 0) + (rec.stored or 0)
+    return (rec.held or 0) + (rec.onAH or 0) + (rec.inMail or 0) + (rec.stored or 0)
 end
 
 -- Rebuilds our own member summary from our items and looted gold.
@@ -374,7 +394,7 @@ function S:Recompute(session)
             local p = S.ItemPending(rec)
             t.pending = t.pending + p
             t.unsold = t.unsold + ((rec.held or 0) + (rec.stored or 0)) * (rec.unitValue or 0)
-                + (S.Tracker.Auctions and S.Tracker.Auctions.ActiveValue(rec) or (rec.onAH or 0) * (rec.unitValue or 0))
+                + (S.Tracker.Auctions and S.Tracker.Auctions.ActiveValue(rec) or ((rec.onAH or 0) + (rec.inMail or 0)) * (rec.unitValue or 0))
         end
     end
     local changed = false

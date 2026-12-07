@@ -161,7 +161,7 @@ function Comm.MyLoot(s)
             e[2] = e[2] + (rec.looted or 0) + (rec.received or 0)
             e[3] = e[3] + S.ItemGold(rec)
             e[4] = e[4] + (rec.held or 0) + (rec.stored or 0)
-            e[5] = e[5] + (rec.onAH or 0)
+            e[5] = e[5] + (rec.onAH or 0) + (rec.inMail or 0)
             e[6] = e[6] + (rec.ahPending or 0)
         end
     end

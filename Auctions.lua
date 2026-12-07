@@ -6,6 +6,8 @@
 --   sold:     a buyer was found; counted at the listed price minus the AH cut
 --             (est) until the gold arrives by mail
 --   done:     the sale mail arrived; gold is the real amount
+--   ended:    gone from the auction house (cancelled, expired, or sold while
+--             we were away); the mail will say which
 --   returned: expired or cancelled, back in the bags
 --
 -- Sales are counted as soon as a buyer is found (the "A buyer has been found"
@@ -22,7 +24,10 @@ T.Auctions = A
 
 local AH_CUT = 0.05
 local POST_WINDOW = 15 -- seconds between the post call and the items leaving the bags
+local RECENT = 30 -- seconds a new listing may be missing from the auction list
 local pendingPosts = {}
+local listReady, awaiting -- the auction list has loaded since the auction house opened
+local owned = {} -- auctionID -> { id = itemID, qty = quantity }, from the auction list
 
 ---------------------------------------------------------------------------
 -- Listings on a record
@@ -34,15 +39,17 @@ local function Copy(t)
     return c
 end
 
--- Units on the auction house without a listing (posted by an older version).
+-- Units on the auction house (or ended) without a listing (from an older version).
 local function Sync(rec)
     rec.listings = rec.listings or {}
-    local active = 0
-    for _, l in ipairs(rec.listings) do
-        if l.status == "active" then active = active + l.qty end
-    end
-    if active < (rec.onAH or 0) then
-        table.insert(rec.listings, 1, { qty = rec.onAH - active, status = "active" })
+    for status, field in pairs({ active = "onAH", ended = "inMail" }) do
+        local n = 0
+        for _, l in ipairs(rec.listings) do
+            if l.status == status then n = n + l.qty end
+        end
+        if n < (rec[field] or 0) then
+            table.insert(rec.listings, 1, { qty = rec[field] - n, status = status })
+        end
     end
     return rec.listings
 end
@@ -93,24 +100,24 @@ local function MyRecords(match)
 end
 
 local function ByName(name)
-    return function(rec) return (rec.name or S.ItemName(rec.itemID, rec.link)) == name end
+    return function(rec) return S.IsItemNamed(rec, name) end
 end
 
 local function ByID(itemID)
     return function(rec) return rec.itemID == itemID end
 end
 
--- What the active listings would bring after the AH cut (vendor value when the
--- price is unknown).
+-- What the listings still on the auction house (or ended, result not known yet)
+-- would bring after the AH cut (vendor value when the price is unknown).
 function A.ActiveValue(rec)
     local value, listed = 0, 0
     for _, l in ipairs(rec.listings or {}) do
-        if l.status == "active" then
+        if l.status == "active" or l.status == "ended" then
             value = value + (l.unit and l.unit * (1 - AH_CUT) or (rec.unitValue or 0)) * l.qty
             listed = listed + l.qty
         end
     end
-    value = value + math.max(0, (rec.onAH or 0) - listed) * (rec.unitValue or 0)
+    value = value + math.max(0, (rec.onAH or 0) + (rec.inMail or 0) - listed) * (rec.unitValue or 0)
     return value
 end
 
@@ -136,14 +143,12 @@ local function ItemIDFromLocation(location)
 end
 
 local function OnPostItem(location, duration, quantity, bid, buyout)
-    local id = ItemIDFromLocation(location)
-    if not id then return end
+    local id = ItemIDFromLocation(location) -- nil if the item already left the slot
     pendingPosts[#pendingPosts + 1] = { id = id, qty = quantity or 1, unit = buyout or bid, duration = duration, at = GetTime() }
 end
 
 local function OnPostCommodity(location, duration, quantity, unitPrice)
     local id = ItemIDFromLocation(location)
-    if not id then return end
     pendingPosts[#pendingPosts + 1] = { id = id, qty = quantity or 1, unit = unitPrice, duration = duration, at = GetTime() }
 end
 
@@ -155,7 +160,7 @@ function A:OnPosted(rec, n)
         local p = pendingPosts[i]
         if GetTime() - p.at > POST_WINDOW then
             table.remove(pendingPosts, i)
-        elseif p.id == rec.itemID and not listing.unit then
+        elseif not listing.unit and (p.id == rec.itemID or (not p.id and p.qty == n)) then
             listing.unit, listing.duration = p.unit, p.duration
             p.qty = p.qty - n
             if p.qty <= 0 then table.remove(pendingPosts, i) end
@@ -171,6 +176,7 @@ function A:OnPosted(rec, n)
         end
     end
     list[#list + 1] = listing
+    if not listing.unit then A:QueryOwned(2) end -- read the price from the auction list
     if listing.unit then
         T.Log(rec, string.format("Listed on the auction house x%d for %s", n, S.Money(listing.unit * n, true)))
     else
@@ -263,20 +269,46 @@ function A:Unsell(rec, n, to)
 end
 
 -- A sale found only through its mail (no earlier notice): close the listings too.
-function A:SoldByMail(rec, n, unit)
-    Move(rec, "active", n, "done", function(l, k)
+-- from: "ended" or "active".
+function A:SoldByMail(rec, n, unit, from)
+    Sync(rec)
+    Move(rec, from or "active", n, "done", function(l, k)
         l.gold = unit * k
         l.soldAt = l.soldAt or time()
     end)
 end
 
-function A:Returned(rec, n)
-    Move(rec, "active", n, "returned")
+function A:Returned(rec, n, from)
+    Sync(rec)
+    Move(rec, from or "active", n, "returned")
 end
 
 -- For a sale entered by hand.
 function A:ManualSold(rec, n, total)
-    Move(rec, "active", n, "done", function(l, k) l.gold = total * k / n end)
+    Sync(rec)
+    local moved = Move(rec, "ended", n, "done", function(l, k) l.gold = total * k / n end)
+    Move(rec, "active", n - moved, "done", function(l, k) l.gold = total * k / n end)
+end
+
+-- Auctions gone from the auction house (cancelled, expired, or sold while we
+-- were away): their result comes by mail.
+function A:End(itemID, qty, why)
+    return T.Take(itemID, "onAH", qty, function(s, rec, k)
+        Sync(rec)
+        Move(rec, "active", k, "ended")
+        Add(rec, "inMail", k)
+        T.Log(rec, string.format("%s x%d, the result comes by mail", why or "Gone from the auction house", k))
+    end)
+end
+
+-- Ended auctions that turned out to be still listed.
+function A:Reopen(itemID, qty)
+    return T.Take(itemID, "inMail", qty, function(s, rec, k)
+        Sync(rec)
+        Move(rec, "ended", k, "active")
+        Add(rec, "onAH", k)
+        T.Log(rec, "Still on the auction house x" .. k)
+    end)
 end
 
 ---------------------------------------------------------------------------
@@ -317,60 +349,128 @@ end
 
 local SOLD = Enum and Enum.AuctionStatus and Enum.AuctionStatus.Sold or 1
 
+local function Totals(id)
+    local records = MyRecords(ByID(id))
+    local tot = { records = records, pending = 0, onAH = 0, inMail = 0, recent = 0 }
+    for _, pair in ipairs(records) do
+        local rec = pair[2]
+        tot.pending = tot.pending + (rec.ahPending or 0)
+        tot.onAH = tot.onAH + (rec.onAH or 0)
+        tot.inMail = tot.inMail + (rec.inMail or 0)
+        for _, l in ipairs(rec.listings or {}) do
+            if l.status == "active" and l.posted and time() - l.posted < RECENT then tot.recent = tot.recent + l.qty end
+        end
+    end
+    return tot
+end
+
+local function PostingNow(id)
+    for _, p in ipairs(pendingPosts) do
+        if (p.id == id or not p.id) and GetTime() - p.at <= POST_WINDOW then return true end
+    end
+end
+
 function A:ReadOwned()
     if not C_AuctionHouse or not C_AuctionHouse.GetNumOwnedAuctions then return end
-    local sold, active, singles = {}, {}, {}
+    local sold, active, prices = {}, {}, {}
     for i = 1, C_AuctionHouse.GetNumOwnedAuctions() do
         local info = C_AuctionHouse.GetOwnedAuctionInfo(i)
         local id = info and info.itemKey and info.itemKey.itemID
         if id then
+            local qty = info.quantity or 1
+            if info.auctionID then owned[info.auctionID] = { id = id, qty = qty } end
             if info.status == SOLD then
-                sold[id] = (sold[id] or 0) + (info.quantity or 1)
+                sold[id] = (sold[id] or 0) + qty
             else
-                active[id] = (active[id] or 0) + (info.quantity or 1)
-                if (info.quantity or 1) == 1 and info.buyoutAmount then
-                    singles[id] = singles[id] or {}
-                    table.insert(singles[id], info.buyoutAmount)
+                active[id] = (active[id] or 0) + qty
+                if info.buyoutAmount and info.buyoutAmount > 0 then
+                    prices[id] = prices[id] or {}
+                    table.insert(prices[id], { qty = qty, unit = info.buyoutAmount })
                 end
             end
         end
     end
+
+    -- Every item we have on the auction house, listed or not.
     local ids = {}
     for id in pairs(sold) do ids[id] = true end
     for id in pairs(active) do ids[id] = true end
+    for _, pair in ipairs(MyRecords(function(rec) return (rec.onAH or 0) + (rec.inMail or 0) > 0 end)) do
+        ids[pair[2].itemID] = true
+    end
+
     for id in pairs(ids) do
-        local records = MyRecords(ByID(id))
-        local pending, onAH = 0, 0
-        for _, pair in ipairs(records) do
-            pending = pending + (pair[2].ahPending or 0)
-            onAH = onAH + (pair[2].onAH or 0)
-        end
         local soldQty, activeQty = sold[id] or 0, active[id] or 0
-        if soldQty > pending then
-            A:MarkSold(ByID(id), soldQty - pending)
-        elseif activeQty > onAH and pending > soldQty then
+        -- Only trust a missing auction once the whole list has loaded, and not
+        -- while an item is being posted (the list and the bags update at different times).
+        local trusted = listReady and not PostingNow(id)
+        local tot = Totals(id)
+        -- Thought to have ended, but still listed (or sold and not counted yet).
+        local want = activeQty + math.max(0, soldQty - tot.pending)
+        if trusted and want > tot.onAH and tot.inMail > 0 then
+            A:Reopen(id, math.min(want - tot.onAH, tot.inMail))
+            tot = Totals(id)
+        end
+        if soldQty > tot.pending then
+            A:MarkSold(ByID(id), soldQty - tot.pending)
+        elseif activeQty > tot.onAH and tot.pending > soldQty then
             -- Counted a whole stack as sold, but part of it is still listed.
-            local back = math.min(activeQty - onAH, pending - soldQty)
+            local back = math.min(activeQty - tot.onAH, tot.pending - soldQty)
             local touched = {}
-            for i = #records, 1, -1 do
+            for i = #tot.records, 1, -1 do
                 if back <= 0 then break end
-                local n = A:Unsell(records[i][2], back, "active")
-                if n > 0 then back = back - n; touched[records[i][1]] = true end
+                local n = A:Unsell(tot.records[i][2], back, "active")
+                if n > 0 then back = back - n; touched[tot.records[i][1]] = true end
             end
             for s in pairs(touched) do S:Changed(s) end
         end
+        -- Listed by us but no longer on the auction house: the mail will tell.
+        if trusted then
+            tot = Totals(id)
+            local gone = tot.onAH - tot.recent - activeQty
+            if gone > 0 then A:End(id, gone, "No longer on the auction house") end
+        end
     end
+
     -- Fill in prices we missed when the item was posted.
-    for id, prices in pairs(singles) do
+    local touched = {}
+    for id, list in pairs(prices) do
         for _, pair in ipairs(MyRecords(ByID(id))) do
             for _, l in ipairs(Sync(pair[2])) do
-                if l.status == "active" and not l.unit and l.qty == 1 and #prices > 0 then
-                    l.unit = table.remove(prices, 1)
+                if l.status == "active" and not l.unit and #list > 0 then
+                    local pick = 1
+                    for i, p in ipairs(list) do
+                        if p.qty == l.qty then pick = i break end
+                    end
+                    l.unit = table.remove(list, pick).unit
+                    T.Log(pair[2], string.format("Listed on the auction house x%d for %s", l.qty, S.Money(l.unit * l.qty, true)))
+                    touched[pair[1]] = true
                 end
             end
         end
     end
+    for s in pairs(touched) do S:Changed(s) end
     S:RefreshUI()
+end
+
+-- Cancelling: the item comes back by mail.
+local function OnCancel(auctionID)
+    local a = auctionID and owned[auctionID]
+    if not a then return end
+    owned[auctionID] = nil
+    A:End(a.id, a.qty, "Auction cancelled")
+end
+
+local queryTimer
+function A:QueryOwned(delay)
+    if queryTimer then queryTimer:Cancel() end
+    queryTimer = C_Timer.NewTimer(delay or 1, function()
+        queryTimer = nil
+        if C_AuctionHouse and C_AuctionHouse.QueryOwnedAuctions and T.CurrentContext() == "auction" then
+            awaiting = true
+            pcall(C_AuctionHouse.QueryOwnedAuctions, {})
+        end
+    end)
 end
 
 ---------------------------------------------------------------------------
@@ -388,22 +488,24 @@ function A:Init()
     Hook("PostCommodity", OnPostCommodity)
     Hook("ConfirmPostItem", OnPostItem)
     Hook("ConfirmPostCommodity", OnPostCommodity)
-    for _, event in ipairs({ "OWNED_AUCTIONS_UPDATED", "CHAT_MSG_SYSTEM", "AUCTION_HOUSE_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_SHOW" }) do
+    Hook("CancelAuction", OnCancel)
+    for _, event in ipairs({ "OWNED_AUCTIONS_UPDATED", "CHAT_MSG_SYSTEM", "AUCTION_HOUSE_SHOW", "PLAYER_INTERACTION_MANAGER_FRAME_SHOW",
+        "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_CANCELED" }) do
         pcall(frame.RegisterEvent, frame, event)
     end
     frame:SetScript("OnEvent", function(_, event, ...)
         if event == "OWNED_AUCTIONS_UPDATED" then
+            if awaiting then listReady, awaiting = true, nil end
             A:ReadOwned()
         elseif event == "CHAT_MSG_SYSTEM" then
             OnSystemMessage(...)
+        elseif event == "AUCTION_HOUSE_AUCTION_CREATED" or event == "AUCTION_CANCELED" then
+            A:QueryOwned(1)
         elseif event == "AUCTION_HOUSE_SHOW" or (event == "PLAYER_INTERACTION_MANAGER_FRAME_SHOW"
             and Enum and Enum.PlayerInteractionType and ... == Enum.PlayerInteractionType.Auctioneer) then
             -- Ask for the list of our auctions, so sales are seen without opening the tab.
-            C_Timer.After(1, function()
-                if C_AuctionHouse and C_AuctionHouse.QueryOwnedAuctions then
-                    pcall(C_AuctionHouse.QueryOwnedAuctions, {})
-                end
-            end)
+            listReady, awaiting = nil, nil
+            A:QueryOwned(1)
         end
     end)
 end

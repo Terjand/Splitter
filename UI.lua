@@ -863,6 +863,7 @@ local function ItemStatus(rec)
         local price, known = S.Tracker.Auctions.ListedPrice(rec)
         parts[#parts + 1] = rec.onAH .. " on AH" .. ((known and price > 0) and (" for " .. S.Money(price, true)) or "")
     end
+    if (rec.inMail or 0) > 0 then parts[#parts + 1] = rec.inMail .. " off the AH, result in mail" end
     if (rec.ahPending or 0) > 0 then parts[#parts + 1] = rec.ahPending .. " sold, gold in mail" end
     if (rec.stored or 0) > 0 then parts[#parts + 1] = rec.stored .. " in bank" end
     local sold = (rec.vendorQty or 0) + (rec.ahQty or 0) + (rec.tradeQty or 0)
@@ -1044,10 +1045,13 @@ local function BuildItemsPage()
         local listed, known = S.Tracker.Auctions.ListedPrice(rec)
         local ahLabel = "Sold on the auction house"
         if (rec.ahPending or 0) > 0 then ahLabel = ahLabel .. Colorize(" (" .. rec.ahPending .. " waiting for mail)", C.faint) end
+        local listLabel = "Listed on the auction house"
+        if (rec.inMail or 0) > 0 then listLabel = listLabel .. Colorize(" (" .. rec.inMail .. " ended, result in mail)", C.faint)
+        elseif not known and (rec.onAH or 0) > 0 then listLabel = listLabel .. Colorize(" (price unknown)", C.faint) end
         local rowsData = {
             { "Sold to vendors", rec.vendorQty, rec.vendorGold },
             { ahLabel, rec.ahQty, rec.ahGold },
-            { "Listed on the auction house" .. ((not known and (rec.onAH or 0) > 0) and Colorize(" (price unknown)", C.faint) or ""), rec.onAH, (rec.onAH or 0) > 0 and listed or nil },
+            { listLabel, (rec.onAH or 0) + (rec.inMail or 0), (rec.onAH or 0) > 0 and listed or nil },
             { "In bags or bank", (rec.held or 0) + (rec.stored or 0), nil },
             { "Sold by trade", rec.tradeQty, rec.tradeGold },
             { "Kept at an agreed value", rec.keptQty, rec.keptGold },
@@ -1068,11 +1072,11 @@ local function BuildItemsPage()
 
         local canKeep = s and s.phase ~= "closed" and not rec.excluded and (rec.held + (rec.stored or 0)) > 0 and rec.holder == S:Me()
         keepBtn:SetActive(canKeep or false)
-        ahBtn:SetActive((s and s.phase ~= "closed" and not rec.excluded and (rec.onAH or 0) > 0 and rec.holder == S:Me()) or false)
+        ahBtn:SetActive((s and s.phase ~= "closed" and not rec.excluded and (rec.onAH or 0) + (rec.inMail or 0) > 0 and rec.holder == S:Me()) or false)
         excludeBtn:SetActive(s and s.phase ~= "closed" or false)
         excludeBtn.label:SetText(rec.excluded and "Count this item again" or "Don't count this item")
         if not valueInput:HasFocus() and valueInput:GetText() == "" then
-            valueInput.box:SetAlpha((canKeep or (rec.onAH or 0) > 0) and 1 or 0.5)
+            valueInput.box:SetAlpha((canKeep or (rec.onAH or 0) + (rec.inMail or 0) > 0) and 1 or 0.5)
         end
     end)
 end

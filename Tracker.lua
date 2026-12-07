@@ -96,7 +96,7 @@ function T:DropWorthless()
             local keep, dropped = {}, false
             for _, rec in ipairs(s.items) do
                 local price = S.SellPrice(rec.link or rec.itemID)
-                if price == 0 and S.ItemGold(rec) == 0 and (rec.onAH or 0) == 0 and (rec.ahPending or 0) == 0 then
+                if price == 0 and S.ItemGold(rec) == 0 and (rec.onAH or 0) + (rec.inMail or 0) == 0 and (rec.ahPending or 0) == 0 then
                     dropped = true
                 else
                     keep[#keep + 1] = rec
@@ -180,7 +180,7 @@ function T:Record(s, itemID, link, holder, member)
     local rec = {
         itemID = itemID, link = link, name = S.ItemName(itemID, link),
         holder = holder, member = member,
-        looted = 0, received = 0, held = 0, onAH = 0, stored = 0,
+        looted = 0, received = 0, held = 0, onAH = 0, inMail = 0, stored = 0,
         vendorQty = 0, vendorGold = 0, ahQty = 0, ahGold = 0, tradeQty = 0, tradeGold = 0,
         keptQty = 0, keptGold = 0, gaveQty = 0, usedQty = 0, transferQty = 0,
         unitValue = (link and S.SellPrice(link)) or S.SellPrice(itemID) or 0,
@@ -261,10 +261,19 @@ local function OnDecrease(itemID, n, after, ctx, old, new)
         end)
         if item then S.Notify("sold " .. ItemText(item, sold) .. " to a vendor for " .. S.Money(gold) .. ".") end
     elseif ctx == "auction" then
-        Take(itemID, "held", n, function(s, rec, k)
+        local taken = Take(itemID, "held", n, function(s, rec, k)
             Add(rec, "onAH", k)
             T.Auctions:OnPosted(rec, k)
         end)
+        -- Listing again something that came back without us noticing.
+        if taken < n then
+            Take(itemID, "inMail", n - taken, function(s, rec, k)
+                T.Auctions:Returned(rec, k, "ended")
+                Log(rec, "Came back from the auction house x" .. k)
+                Add(rec, "onAH", k)
+                T.Auctions:OnPosted(rec, k)
+            end)
+        end
     elseif ctx == "bank" then
         Take(itemID, "held", n, function(s, rec, k)
             Add(rec, "stored", k)
@@ -499,14 +508,17 @@ local function CreditSale(id)
     -- Sales noticed earlier only need their estimate replaced by the real amount.
     local remaining = T.Auctions:Settle(info.item, info.count, unit)
     local gold, sold, item = 0, 0, nil
-    TakeWhere(function(rec) return (rec.name or S.ItemName(rec.itemID, rec.link)) == info.item end, "onAH", remaining,
-        function(s, rec, n)
+    local function Match(rec) return S.IsItemNamed(rec, info.item) end
+    -- Auctions that ended (sold while we were away) first, then ones still listed.
+    for _, field in ipairs({ "inMail", "onAH" }) do
+        remaining = remaining - TakeWhere(Match, field, remaining, function(s, rec, n)
             Add(rec, "ahQty", n)
             Add(rec, "ahGold", unit * n)
-            T.Auctions:SoldByMail(rec, n, unit)
+            T.Auctions:SoldByMail(rec, n, unit, field == "inMail" and "ended" or "active")
             Log(rec, "Sold on the auction house x" .. n .. " for " .. S.Money(unit * n, true))
             gold, sold, item = gold + unit * n, sold + n, rec
         end)
+    end
     if item then S.Notify("sold " .. ItemText(item, sold) .. " on the auction house for " .. S.Money(gold) .. ".") end
     return true
 end
@@ -536,6 +548,14 @@ end
 
 -- Items appeared in the bags while the mailbox is open.
 function OnMailItemArrived(itemID, n)
+    -- Auctions we know have ended (cancelled or expired) come back first.
+    local back = Take(itemID, "inMail", n, function(s, rec, m)
+        Add(rec, "held", m)
+        T.Auctions:Returned(rec, m, "ended")
+        Log(rec, "Came back from the auction house x" .. m)
+    end)
+    returned[itemID] = (returned[itemID] or 0) + back
+    n = n - back
     local k = math.min(n, (returnable[itemID] or 0) - (returned[itemID] or 0))
     if k <= 0 then return end
     returned[itemID] = (returned[itemID] or 0) + k
@@ -627,11 +647,10 @@ end
 
 -- For auction sales Splitter missed: count everything on the AH as sold for this much.
 function T:MarkAHSold(s, rec, value)
-    local n = rec.onAH or 0
+    local n = (rec.onAH or 0) + (rec.inMail or 0)
     if n <= 0 then return end
-    T.Auctions.Sync(rec)
     T.Auctions:ManualSold(rec, n, value)
-    rec.onAH = 0
+    rec.onAH, rec.inMail = 0, 0
     Add(rec, "ahQty", n)
     Add(rec, "ahGold", value)
     Log(rec, "Marked as sold on the auction house x" .. n .. " for " .. S.Money(value, true))
